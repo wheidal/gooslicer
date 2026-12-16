@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install . pytest
+      - name: Test
+        # Tests that need Elegoo's reference files (reference/) are skipped here.
+        run: python -m pytest -q
+      - name: Smoke test the command
+        run: |
+          gooslicer profiles
+          python - <<'PY'
+          import trimesh
+          trimesh.creation.box([10, 10, 5]).export("cube.stl")
+          PY
+          gooslicer slice cube.stl -o cube.goo --report report.json --strict
+          gooslicer info cube.goo --check

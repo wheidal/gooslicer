@@ -1,12 +1,23 @@
 # gooslicer
 
+[![tests](https://github.com/wheidal/gooslicer/actions/workflows/tests.yml/badge.svg)](https://github.com/wheidal/gooslicer/actions/workflows/tests.yml)
+
 A command-line slicer for MSLA resin printers, starting with the Elegoo Mars 5 Ultra.
 See [SPEC.md](SPEC.md) for the design and roadmap.
 
 **Status:** phases 1–4 done (slicing, `.goo` output, checks, hollowing); nothing has
 been printed yet. Until the first test prints, open every file in UVtools before printing it.
 
-## Setup
+## Install
+
+```sh
+uv tool install git+https://github.com/wheidal/gooslicer     # or: pipx install git+https://github.com/wheidal/gooslicer
+gooslicer --version
+```
+
+Upgrade later with `uv tool upgrade gooslicer` (or `pipx upgrade gooslicer`).
+
+## Development
 
 ```sh
 uv venv && uv pip install -e . pytest
