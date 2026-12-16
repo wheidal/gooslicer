@@ -19,9 +19,10 @@ from .estimate import format_duration, layer_settings, print_time_s
 from .export import encode_layer, header_fields, layer_definition
 from .formats import goo
 from .arrange import arrange
-from .checks import Checker, Issue
+from .checks import Checker, Issue, analyze
 from .hollow import HollowError, hollow
 from .mesh import MeshError, load_mesh, place, repair, transform
+from .pipeline import default_workers, in_order
 from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
 from .render import render_thumbnail
 from .slice import Slicer
@@ -86,6 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-repair", action="store_true", help="don't try to fix the mesh")
     s.add_argument("--no-checks", action="store_true",
                    help="skip the island / suction cup / resin trap checks (faster)")
+    s.add_argument("--threads", type=int, default=default_workers(), metavar="N",
+                   help=f"layers worked on at once (default {default_workers()})")
     s.add_argument("--report", type=Path, metavar="FILE.json", help="write a JSON report of the results")
     s.add_argument("--strict", action="store_true",
                    help="exit with code 2 if any check finds a problem")
@@ -183,18 +186,24 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     writer = None if args.no_goo or out_path is None else goo.GooWriter(out_path)
     lit = 0.0
     empty_layers = 0
+    def work(i: int):
+        """Everything for one layer that doesn't depend on other layers (runs on a thread)."""
+        layer = slicer.layer(i)
+        if hollowing:
+            layer = hollowing.apply(layer, printer)
+        data = encode_layer(layer, printer) if writer else None
+        analysis = analyze(layer.mask) if checker else None
+        return layer, data, analysis
+
     with writer if writer else _NullContext():
-        for layer in slicer:
-            if hollowing:
-                layer = hollowing.apply(layer, printer)
+        for layer, data, analysis in in_order(n, work, max(1, args.threads)):
             lit += layer.lit_pixels
             empty_layers += layer.pixel_count == 0
             if writer:
                 z_top = (layer.index + 1) * lh
-                writer.add_encoded_layer(layer_definition(z_top, layer_settings(layer.index, resin)),
-                                         encode_layer(layer, printer))
+                writer.add_encoded_layer(layer_definition(z_top, layer_settings(layer.index, resin)), data)
             if checker:
-                checker.add(layer)
+                checker.add(layer, analysis)
             if sheet is not None and layer.index in sheet_idx:
                 sheet.add(layer)
             if layer.index in full_png:

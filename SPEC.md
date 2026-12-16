@@ -65,6 +65,7 @@ gooslicer send FILE.goo           # (phase 5) Wi-Fi upload
 | `--plate` | put all the models on one plate, in one `.goo` (arranged automatically in rows, centered) |
 | `--copies N` | N copies of each model (on one plate per model, or on the shared `--plate`) |
 | `--spacing MM` | gap between models on a plate (default 3) |
+| `--threads N` | layers worked on at once (default: number of cores, at most 8) |
 | `--report FILE.json` | write a machine-readable report |
 | `--strict` | exit code 2 if any check finds a problem (islands, suction cups, resin traps) |
 | `-o OUT` | output file, or a directory in batch mode |
@@ -231,7 +232,18 @@ Dependencies: `numpy`, `scipy`, `trimesh`, `networkx` (winding repair), `Pillow`
 - Slicing a typical 50 mm miniature (≈ 1000 layers at 0.05 mm) on this machine should take under 2 minutes, not counting hollowing.
 - Peak memory under 4 GB.
 
-Measured on the Rook (1000 layers, 236k triangles): about 19 s without checks, 36 s with them. Was 55 s before the encoder was vectorized and made to work on the cropped region (2026-12-15); output stayed byte-identical. If more speed is needed, layers could be sliced in parallel processes.
+Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
+
+| | 1 thread | 8 threads (default) |
+|---|---|---|
+| Rook, with checks | 34 s | 17 s |
+| Rook ×4 on one plate | 186 s | 93 s |
+| Rook, `--aa 4` | 52 s | (not measured) |
+
+- Layers are produced on a thread pool (`pipeline.py`): slicing, filling, hollowing, encoding and the one-layer part of the checks (region labelling with sizes and centres) run in parallel; results come back in order. numpy and OpenCV release the GIL, so threads work and no layer images are copied between processes.
+- The in-order part of the checks (comparing each layer with the one below) runs on the main thread, about 4–5 ms per layer.
+- The output is byte-identical whatever the thread count.
+- Earlier steps: the encoder was vectorized and made to work on the cropped region (55 s → 19 s, output byte-identical), and region labelling moved from scipy to OpenCV.
 
 ## 9. Phases
 

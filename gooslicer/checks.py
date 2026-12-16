@@ -95,6 +95,36 @@ class _Cavities:
 
 
 @dataclass
+class Analysis:
+    """The part of the checks that needs only one layer (can run on any thread)."""
+    solid: np.ndarray  # labels of solid regions, 8-connected
+    solid_count: int
+    solid_area: np.ndarray  # pixels per solid label (index 0 = background)
+    solid_center: np.ndarray  # (row, col) centroid per solid label, in mask coordinates
+    cavities: np.ndarray  # labels of enclosed empty regions 1..count, 0 = none
+    cavity_count: int
+
+
+def analyze(mask: np.ndarray) -> Analysis:
+    if mask.size == 0 or not mask.any():
+        z = np.zeros(mask.shape, dtype=np.int32)
+        return Analysis(z, 0, np.zeros(1, np.int64), np.zeros((1, 2)), z, 0)
+    n, solid, stats, centroids = cv2.connectedComponentsWithStats(
+        mask.view(np.uint8), connectivity=8, ltype=cv2.CV_32S)
+    n_solid = n - 1
+    areas = stats[:, cv2.CC_STAT_AREA].astype(np.int64)
+    centers = centroids[:, ::-1]  # OpenCV gives (x, y) = (col, row)
+    # A one-pixel empty border joins all the open space around the model into one region.
+    labels, n = _label(np.pad(~mask, 1, constant_values=True), 4)
+    open_label = labels[0, 0]
+    labels = labels[1:-1, 1:-1]
+    cav = labels.copy()
+    cav[labels == open_label] = 0
+    cav[labels > open_label] -= 1  # enclosed regions 1..n-1, open region 0
+    return Analysis(solid, n_solid, areas, centers, cav, max(n - 1, 0))
+
+
+@dataclass
 class _Snapshot:
     """A layer kept for comparing with the next one."""
     solid: np.ndarray
@@ -129,12 +159,16 @@ class Checker:
         px, py = self.printer.pixel_size_mm
         return (col + 0.5 - W / 2) * px, (H / 2 - row - 0.5) * py
 
-    def add(self, layer: Layer) -> None:
+    def add(self, layer: Layer, analysis: Analysis | None = None) -> None:
+        """Check the next layer (in print order). `analysis` may be precomputed with analyze()."""
         mask = layer.mask
-        cavities, base, count = self._label_cavities(mask)
-        cur = _Snapshot(mask, cavities, base, count, layer.row0, layer.col0)
+        a = analysis or analyze(mask)
+        base = self.next_id - 1
+        self.uf.add(range(self.next_id, self.next_id + a.cavity_count))
+        self.next_id += a.cavity_count
+        cur = _Snapshot(mask, a.cavities, base, a.cavity_count, layer.row0, layer.col0)
         if layer.index > 0:
-            self._find_islands(layer, self.prev)
+            self._find_islands(layer, self.prev, a)
         self._link(layer.index, cur, self.prev)
         self.prev = cur
 
@@ -159,45 +193,22 @@ class Checker:
 
     # -- islands
 
-    def _find_islands(self, layer: Layer, prev: _Snapshot | None) -> None:
+    def _find_islands(self, layer: Layer, prev: _Snapshot | None, a: Analysis) -> None:
+        """A solid region is an island if none of its pixels has solid under it."""
+        if not a.solid_count:
+            return
         mask = layer.mask
-        if not mask.any():
-            return
-        labels, n = _label(mask, 8)
         below = _window(prev, layer.row0, layer.col0, *mask.shape) if prev else np.zeros_like(mask)
-        supported = np.bincount(labels[mask & below], minlength=n + 1) > 0
-        supported[0] = True
-        if supported.all():
-            return
-        areas = np.bincount(labels.ravel(), minlength=n + 1)
-        rows, cols = np.indices(mask.shape)
-        rsum = np.bincount(labels.ravel(), weights=rows.ravel(), minlength=n + 1)
-        csum = np.bincount(labels.ravel(), weights=cols.ravel(), minlength=n + 1)
-        for i in np.flatnonzero(~supported):
-            if areas[i] * self.pixel_area < MIN_ISLAND_AREA_MM2:
+        new = mask & ~below
+        new_count = np.bincount(a.solid[new], minlength=a.solid_count + 1)
+        islands = np.flatnonzero(new_count == a.solid_area)
+        for i in islands[islands > 0]:
+            area = a.solid_area[i] * self.pixel_area
+            if area < MIN_ISLAND_AREA_MM2:
                 continue
-            x, y = self._xy(layer.row0 + rsum[i] / areas[i], layer.col0 + csum[i] / areas[i])
-            self.islands.append(Issue("island", layer.index, layer.index, areas[i] * self.pixel_area, x, y))
-
-    # -- cavities
-
-    def _label_cavities(self, mask: np.ndarray) -> tuple[np.ndarray, int, int]:
-        """Enclosed empty regions of a layer: (local numbers 1..count, global base, count)."""
-        base = self.next_id - 1
-        if mask.size == 0:
-            return np.zeros(mask.shape, dtype=np.int32), base, 0
-        # A one-pixel empty border joins all the open space around the model into one region.
-        labels, n = _label(np.pad(~mask, 1, constant_values=True), 4)
-        open_label = labels[0, 0]
-        labels = labels[1:-1, 1:-1]
-        # Renumber so the enclosed regions are 1..n-1 and the open region is 0.
-        local = labels.copy()
-        local[labels == open_label] = 0
-        local[labels > open_label] -= 1
-        count = max(n - 1, 0)
-        self.uf.add(range(self.next_id, self.next_id + count))
-        self.next_id += count
-        return local, base, count
+            r, c = a.solid_center[i]
+            x, y = self._xy(layer.row0 + r, layer.col0 + c)
+            self.islands.append(Issue("island", layer.index, layer.index, area, x, y))
 
     def _link(self, index: int, cur: _Snapshot, prev: _Snapshot | None) -> None:
         if prev is not None and (cur.count or prev.count):
