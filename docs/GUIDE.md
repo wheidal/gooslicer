@@ -13,6 +13,7 @@ are for.
 ```sh
 gooslicer gui                 # the window
 gooslicer gui model.stl       # the window, with a model already added
+gooslicer gui --light         # the light theme (dark is the default)
 gooslicer desktop             # once: puts goo slicer in your applications menu
 ```
 
@@ -56,7 +57,9 @@ did it go?** records how a print came out.
 ![The 3D preview with supports](images/gui_3d.png)
 
 **3D preview** shows the model as it will print, with its supports, raft and
-label. Drag to turn it; the mouse wheel zooms.
+label. Drag to turn it; the mouse wheel zooms. The graphics card draws it, so even
+big models with hundreds of supports turn smoothly (the first line in the log
+says which card; without one it still works, just slower).
 
 To change the supports:
 

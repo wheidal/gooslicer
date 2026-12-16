@@ -14,11 +14,21 @@ test prints, open every file in UVtools before printing it.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/wheidal/gooslicer     # or: pipx install git+https://github.com/wheidal/gooslicer
+sudo apt install python3-tk                  # Tk for the system's Python (Ubuntu, Debian)
+uv tool install --python /usr/bin/python3 git+https://github.com/wheidal/gooslicer
 gooslicer --version
 ```
 
+Use the system's Python (`--python /usr/bin/python3`, or `pipx install
+git+https://github.com/wheidal/gooslicer`): the Python that uv downloads by itself
+has a Tk that can't use your desktop's fonts, so the window's text looks rough.
+Everything else works the same either way.
+
 Upgrade later with `uv tool upgrade gooslicer` (or `pipx upgrade gooslicer`).
+
+The window draws its 3D view with the graphics card (OpenGL 3.3) when there is one,
+and without it otherwise (slower to turn and zoom); `GOOSLICER_NO_GPU=1` turns the
+graphics card off. `gooslicer gui --light` gives the light theme.
 
 ## Development
 

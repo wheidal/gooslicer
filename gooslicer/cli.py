@@ -205,6 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="don't make it the app that opens model files")
     g = sub.add_parser("gui", help="open the goo slicer window")
     g.add_argument("models", nargs="*", type=Path, metavar="MODEL.stl")
+    g.add_argument("--light", action="store_true", help="the light theme instead of the dark one")
     return p
 
 
@@ -841,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "gui":
             from .gui import run
-            return run([str(m) for m in args.models])
+            return run([str(m) for m in args.models], theme="light" if args.light else "dark")
         return cmd_slice(args)
     except (ProfileError, goo.GooError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)

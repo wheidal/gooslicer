@@ -234,7 +234,88 @@ def jump_layers(areas, threshold: float) -> list[int]:
     return (np.flatnonzero(np.diff(a) >= threshold) + 1).tolist()
 
 
-def run(models: list[str] | None = None) -> int:
+SANS = ("Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Nimbus Sans L", "Helvetica")
+MONO = ("Ubuntu Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Nimbus Mono L", "Courier")
+SMOOTH_FONT_HINT = (
+    "note: this Python's Tk can't use your desktop's fonts (it was built without Xft), so text\n"
+    "looks rough. Install goo slicer with the system's Python instead:\n"
+    "  sudo apt install python3-tk\n"
+    "  uv tool install --reinstall --python /usr/bin/python3 git+https://github.com/wheidal/gooslicer\n")
+
+
+def smooth_fonts(root) -> bool:
+    """Whether Tk sees the desktop's fonts (Xft); without it only old X bitmap fonts."""
+    import tkinter.font as tkfont
+    families = {f.lower() for f in tkfont.families(root)}
+    return any(f.lower() in families for f in SANS[:5])
+
+
+def match_screen_scaling(root) -> None:
+    """Tk 8.6 sizes the window for the X server's 96 dpi while its fonts follow the
+    desktop's Xft.dpi (192 on a doubled screen): fonts too big for the window. Use
+    Xft.dpi for Tk's sizes too (Tk 9 already does)."""
+    import subprocess
+    if float(root.tk.call("info", "patchlevel")[:3]) >= 9:
+        return
+    try:
+        out = subprocess.run(["xrdb", "-query"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    for line in out.splitlines():
+        if line.startswith("Xft.dpi:"):
+            try:
+                dpi = float(line.split(":", 1)[1])
+            except ValueError:
+                return
+            if 50 <= dpi <= 600:
+                root.tk.call("tk", "scaling", dpi / 72)
+            return
+
+
+def _linux_fonts(root) -> None:
+    """sv-ttk asks for Windows' Segoe UI in pixel sizes: tiny, in a fallback font,
+    on a Linux screen with scaling. Use the desktop's font, in points."""
+    import tkinter.font as tkfont
+    families = {f.lower(): f for f in tkfont.families(root)}
+    sans = next((families[f.lower()] for f in SANS if f.lower() in families), None)
+    mono = next((families[f.lower()] for f in MONO if f.lower() in families), None)
+    for name in root.tk.call("font", "names"):
+        name = str(name)
+        font = tkfont.nametofont(name, root=root)
+        if name.startswith("SunValley"):
+            size = font.cget("size")
+            semibold = "Semibold" in font.cget("family")
+            font.configure(family=sans or "TkDefaultFont", size=round(abs(size) * 0.75) if size < 0 else size,
+                           weight="bold" if semibold else "normal")
+        elif name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont") and sans:
+            font.configure(family=sans, size=10)
+        elif name == "TkFixedFont" and mono:
+            font.configure(family=mono, size=10)
+
+
+def apply_theme(root, theme: str) -> dict:
+    """The Sun Valley theme (sv-ttk) for the ttk widgets, and matching colors for
+    the plain Tk ones (lists, the log), which no ttk theme reaches. Returns those
+    colors as widget options. Without sv-ttk, Tk's own look and colors."""
+    try:
+        import sv_ttk
+    except ImportError:
+        return {"list": {}, "text": {}}
+    sv_ttk.set_theme(theme)
+    _linux_fonts(root)
+    dark = theme == "dark"
+    bg, fg = ("#2b2b2b", "#e6e6e6") if dark else ("#ffffff", "#1c1c1c")
+    sel = "#2f60d8" if dark else "#4a7cf0"
+    common = {"background": bg, "foreground": fg, "highlightthickness": 0, "borderwidth": 1,
+              "relief": "flat"}
+    root.option_add("*TCombobox*Listbox.background", bg)  # the dropdowns' lists
+    root.option_add("*TCombobox*Listbox.foreground", fg)
+    return {"list": {**common, "selectbackground": sel, "selectforeground": "#ffffff"},
+            "text": {**common, "insertbackground": fg, "selectbackground": sel}}
+
+
+def run(models: list[str] | None = None, theme: str = "dark") -> int:
+    import os
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
     from PIL import Image, ImageTk
@@ -244,11 +325,17 @@ def run(models: list[str] | None = None) -> int:
     from .hollow import inside_hole
     from .job import SupportEdits, frame_of, prepare
     from .mesh import FORMATS, load_mesh
-    from .render import BASE_COLOR, SUPPORT_COLOR, render
+    from .gpu_render import Renderer
+    from .render import BASE_COLOR, SUPPORT_COLOR
     from .supports import generate as generate_supports
 
     root = tk.Tk()
     root.title("goo slicer")
+    match_screen_scaling(root)
+    colors = apply_theme(root, theme)
+    # The 3D view is drawn by the graphics card when there is one (GOOSLICER_NO_GPU=1: never).
+    renderer = Renderer(use_gpu=not os.environ.get("GOOSLICER_NO_GPU"))
+    render = renderer.render
     # Size in points (scaled for HiDPI screens), at most 90% of the screen.
     pt = float(root.tk.call("tk", "scaling"))
     w = min(int(1000 * pt), int(root.winfo_screenwidth() * 0.9))
@@ -287,7 +374,7 @@ def run(models: list[str] | None = None) -> int:
 
     mbox = ttk.LabelFrame(left, text="Models", padding=6)
     mbox.pack(fill="x")
-    model_list = tk.Listbox(mbox, height=4, width=36, selectmode="extended")
+    model_list = tk.Listbox(mbox, height=4, width=36, selectmode="extended", **colors["list"])
     model_list.pack(fill="x")
     mbtn = ttk.Frame(mbox)
     mbtn.pack(fill="x", pady=(4, 0))
@@ -400,12 +487,12 @@ def run(models: list[str] | None = None) -> int:
     chart.pack(fill="x", pady=(2, 0))
     lower = ttk.Frame(right)
     lower.pack(fill="x", pady=(6, 0))
-    log = tk.Text(lower, height=9, wrap="word", font="TkFixedFont", width=60)
+    log = tk.Text(lower, height=9, wrap="word", font="TkFixedFont", width=60, **colors["text"])
     log.pack(side="left", fill="both", expand=True)
     log.configure(state="disabled")
     pbox = ttk.LabelFrame(lower, text="Problems (click to see)", padding=4)
     pbox.pack(side="left", fill="y", padx=(6, 0))
-    problem_list = tk.Listbox(pbox, height=8, width=34, exportselection=False)
+    problem_list = tk.Listbox(pbox, height=8, width=34, exportselection=False, **colors["list"])
     problem_list.pack(fill="both", expand=True)
 
     # ---- behaviour ------------------------------------------------------
@@ -522,7 +609,19 @@ def run(models: list[str] | None = None) -> int:
             return
         up = getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4
         state["zoom"] = max(0.5, min(20.0, state["zoom"] * (1.2 if up else 1 / 1.2)))
-        show_3d()
+        # Wheel notches come faster than frames: draw the latest zoom once per frame,
+        # roughly while it turns (without a graphics card), in full once it stops.
+        if not state["pending"]:
+            state["pending"] = True
+
+            def frame():
+                state["pending"] = False
+                show_3d(fast=not renderer.gpu)
+            root.after(10, frame)
+        if not renderer.gpu:
+            if state.get("settle"):
+                root.after_cancel(state["settle"])
+            state["settle"] = root.after(300, lambda: (state.update(settle=None), show_3d()))
 
     canvas.bind("<ButtonPress-1>", on_press)
     canvas.bind("<B1-Motion>", on_motion)
@@ -1081,5 +1180,9 @@ def run(models: list[str] | None = None) -> int:
     canvas.bind("<Configure>", redraw)
     root.after(50, poll)
     root.after(200, refresh_models)
+    write_log(f"3D view: {renderer.name}\n")
+    if not smooth_fonts(root):
+        write_log(SMOOTH_FONT_HINT)
     root.mainloop()
+    renderer.release()
     return 0
