@@ -123,6 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--layers", default="", metavar="SPEC", help="layers to export as PNG, e.g. 0,100,every:250")
 
     sub.add_parser("profiles", help="list printer and resin profiles")
+    g = sub.add_parser("gui", help="open the goo slicer window")
+    g.add_argument("models", nargs="*", type=Path, metavar="MODEL.stl")
     return p
 
 
@@ -244,7 +246,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
             if layer.index in full_png:
                 save_layer_png(layer, printer, preview_dir / f"layer_{layer.index:05d}.png")
             if layer.index % 25 == 0 or layer.index == n - 1:
-                _progress(layer.index + 1, n)
+                (getattr(args, "on_progress", None) or _progress)(layer.index + 1, n)
         if sys.stderr.isatty():
             print(file=sys.stderr)
 
@@ -440,6 +442,9 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_profiles()
         if args.command == "info":
             return cmd_info(args)
+        if args.command == "gui":
+            from .gui import run
+            return run([str(m) for m in args.models])
         return cmd_slice(args)
     except (ProfileError, goo.GooError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)

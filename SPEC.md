@@ -14,7 +14,7 @@ A command-line slicer for MSLA resin printers. It targets the Elegoo Mars 5 Ultr
 
 ### Non-goals (v1)
 - Clever supports: the generator (§7) is a simple first version: straight pillars, no branching, no manual editing.
-- GUI or 3D viewer (CLI first; a GUI may come later).
+- A 3D viewer or editor: the window (`gooslicer gui`) shows a still 3D view of the model and the sliced layers, nothing more.
 - Windows / macOS.
 - OBJ / 3MF input.
 
@@ -258,7 +258,7 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 3. **Daily-driver features:** resin profiles, repair, batch mode, estimates, JSON report, island/suction checks. ✅ *Done 2026-12-15. Resin profile for ELEGOO Standard Grey added (starting point from Elegoo's Rook settings, needs calibrating).*
 4. **Hollowing + drain holes.** ✅ *Done 2026-12-15, checked against UVtools. Not printed yet.*
 5. **Wi-Fi upload:** needs research into the Mars 5 Ultra's network protocol (probably Elegoo/Chitu SDCP over WebSocket, but not confirmed).
-6. **Later:** GUI. *Supports, first version, done 2026-12-15 (see §7).* *Multiple models per plate done 2026-12-15 (shelf packing of bounding rectangles; a part is turned 90° if that makes it fit).* *Anti-aliasing done 2026-12-15 (not printed yet).*
+6. **Later:** *Supports, first version, done 2026-12-15 (see §7). GUI done 2026-12-15: `gooslicer gui` (Tkinter, no extra dependencies): models, settings, hollowing and supports, slicing on a background thread with progress and log, a layer viewer for any .goo (arrow keys step layers, zoom to model), and Open in UVtools. The window builds the same argument list as the CLI, so options are checked in one place.* *Multiple models per plate done 2026-12-15 (shelf packing of bounding rectangles; a part is turned 90° if that makes it fit).* *Anti-aliasing done 2026-12-15 (not printed yet).*
 
 ## 10. Open questions
 
