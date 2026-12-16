@@ -251,6 +251,29 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 - The output is byte-identical whatever the thread count.
 - Earlier steps: the encoder was vectorized and made to work on the cropped region (55 s → 19 s, output byte-identical), and region labelling moved from scipy to OpenCV.
 
+### Calibration and compensation (2026-12-15)
+
+- **`gooslicer calibrate`** writes a test part (44 × 26 × 7 mm, about 3.4 ml, about 15 min each) at five exposure times from −20% to +30% of the profile's, plus a README.txt on what to look at and measure. The part has:
+  - a 10 mm square (XY);
+  - a 44 mm base (elephant's foot);
+  - a 1 mm bridge bar over 8 mm (light bleed);
+  - 1–3 mm through holes, vented by a groove under the base;
+  - 0.3–2 mm pins, 0.2–0.6 mm walls and 0.1–0.5 mm slots;
+  - a raised exposure label in stencil 7-segment digits (closed digit loops would be suction cups).
+
+  The prints are made with compensation forced to 0. Mesh booleans use `manifold3d`.
+- **`gooslicer calibrate --square X,Y --base L --bar T`** turns caliper readings into settings:
+  - `xy_mm = −(square − 10)/2`;
+  - `elephant_foot_mm = (base − 44)/2 + xy_mm`, at least 0;
+  - light bleed = bar − 1 mm (reported only; for future Z compensation).
+- **Resin `[compensation]`:**
+  - `xy_mm` grows or shrinks each layer by whole pixels (OpenCV dilate/erode with a round kernel; gray images with anti-aliasing).
+  - `elephant_foot_mm` shrinks the bottom layers further, fading over the transition layers in proportion to their extra exposure.
+  - Applied after hollowing and before encoding and checks.
+- **Resin `[dynamic]` (optional):** between `area_low_mm2` and `area_high_mm2`, normal and transition layers get up to `extra_wait_s` more wait before exposure and a first lift stage slowed to `lift_speed_factor` × speed. Bottom layers are unchanged. The print-time estimate includes these changes. Unconfirmed: whether the Mars 5 Ultra firmware follows per-layer lift speeds.
+- **Layer area:** every slice reports the largest layer and the largest layer-to-layer increase after the transition layers. Peel force follows the area to be released, so a sudden jump is where failures and layer shifts are most likely. This is informational only.
+- **Not yet:** Z (light-bleed) compensation, which needs a measured bleed depth and a look-ahead of a few layers; per-pixel gray exposure tests.
+
 ## 9. Phases
 
 1. **Core:** STL load, transform/place, slice, rasterize, PNG preview. Checked with tests. ✅ *Done 2026-12-15: 21 tests; a 115k-triangle, 1,060-layer model slices in about 11 s using about 240 MB.*

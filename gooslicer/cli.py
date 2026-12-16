@@ -20,6 +20,7 @@ from .export import encode_layer, header_fields, layer_definition
 from .formats import goo
 from .arrange import arrange
 from .checks import Checker, Issue, analyze
+from .compensate import compensate
 from .hollow import HollowError, hollow, inside_hole
 from .mesh import MeshError, load_mesh, place, repair, transform
 from .pipeline import default_workers, in_order
@@ -123,6 +124,21 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--layers", default="", metavar="SPEC", help="layers to export as PNG, e.g. 0,100,every:250")
 
     sub.add_parser("profiles", help="list printer and resin profiles")
+    c = sub.add_parser("calibrate", help="make calibration prints, or turn their measurements into settings",
+                       description="Without measurements: writes the calibration part at several exposure "
+                       "times, ready to print. With --square/--base/--bar: computes compensation settings.")
+    c.add_argument("-o", "--output", type=Path, default=Path("calibration"), metavar="DIR",
+                   help="folder for the prints (default ./calibration)")
+    c.add_argument("-p", "--printer", default="mars5ultra")
+    c.add_argument("-r", "--resin", default="elegoo-standard-grey-0.05")
+    c.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    c.add_argument("--exposures", type=lambda t: [float(v) for v in t.split(",")], metavar="S,S,...",
+                   help="exposure times to print (default: five from -20%% to +30%% of the profile's)")
+    c.add_argument("--aa", type=int, choices=(1, 2, 4, 8), default=1, dest="anti_alias")
+    c.add_argument("--square", type=lambda t: tuple(float(v) for v in t.split(",")), metavar="X[,Y]",
+                   help="measured size of the 10 mm square (mm)")
+    c.add_argument("--base", type=float, metavar="MM", help="measured length of the 44 mm base at its bottom edge")
+    c.add_argument("--bar", type=float, metavar="MM", help="measured thickness of the 1 mm bridge bar")
     g = sub.add_parser("gui", help="open the goo slicer window")
     g.add_argument("models", nargs="*", type=Path, metavar="MODEL.stl")
     return p
@@ -223,11 +239,17 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     writer = None if args.no_goo or out_path is None else goo.GooWriter(out_path)
     lit = 0.0
     empty_layers = 0
+    areas: list[float] = []  # exposed area of each layer, mm^2
+    px, py = printer.pixel_size_mm
+    compensating = resin.xy_offset_mm != 0 or resin.elephant_foot_mm != 0
+
     def work(i: int):
         """Everything for one layer that doesn't depend on other layers (runs on a thread)."""
         layer = slicer.layer(i)
         if hollowing:
             layer = hollowing.apply(layer, printer)
+        if compensating:
+            layer = compensate(layer, resin, printer)
         data = encode_layer(layer, printer) if writer else None
         analysis = analyze(layer.mask) if checker else None
         return layer, data, analysis
@@ -235,10 +257,12 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     with writer if writer else _NullContext():
         for layer, data, analysis in in_order(n, work, max(1, args.threads)):
             lit += layer.lit_pixels
+            areas.append(layer.lit_pixels * px * py)
             empty_layers += layer.pixel_count == 0
             if writer:
                 z_top = (layer.index + 1) * lh
-                writer.add_encoded_layer(layer_definition(z_top, layer_settings(layer.index, resin)), data)
+                settings = layer_settings(layer.index, resin, areas[-1])
+                writer.add_encoded_layer(layer_definition(z_top, settings), data)
             if checker:
                 checker.add(layer, analysis)
             if sheet is not None and layer.index in sheet_idx:
@@ -250,9 +274,8 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         if sys.stderr.isatty():
             print(file=sys.stderr)
 
-        px, py = printer.pixel_size_mm
         volume_mm3 = lit * px * py * lh
-        seconds = print_time_s(n, resin, printer)
+        seconds = print_time_s(n, resin, printer, areas)
         if writer:
             fields = header_fields(printer, resin, lh, n, seconds, volume_mm3, args.anti_alias)
             big = render_thumbnail(mesh, goo.BIG_PREVIEW)
@@ -267,6 +290,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview")
     if empty_layers:
         warnings.append(f"{empty_layers} empty layer(s)")
+    peel = area_analysis(areas, resin.bottom_layers + resin.transition_layers)
     result.update({
         "output": str(writer.path) if writer else None,
         "size_mm": [_round(v) for v in size],
@@ -277,6 +301,8 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         "cost": _round(volume_ml / 1000 * resin.price_per_liter, 2),
         "price_unit": resin.price_unit,
         "print_time_s": round(seconds),
+        "layer_area": peel,
+        "compensation": {"xy_mm": resin.xy_offset_mm, "elephant_foot_mm": resin.elephant_foot_mm},
         "checked": checker is not None,
         "issues": [{k: (_round(v) if isinstance(v, float) else v) for k, v in i.to_dict().items()} for i in issues],
         "warnings": warnings,
@@ -292,6 +318,11 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     print(f"  layers      {n} @ {lh} mm")
     print(f"  resin       {volume_ml:.2f} ml, {volume_ml * resin.density_g_ml:.1f} g")
     print(f"  print time  {format_duration(seconds)} (estimate)")
+    if peel["largest_mm2"]:
+        print(f"  layer area  largest {peel['largest_mm2']:.0f} mm² (layer {peel['largest_layer']}), "
+              f"biggest increase +{peel['largest_increase_mm2']:.0f} mm² (layer {peel['largest_increase_layer']})")
+    if compensating:
+        print(f"  compensated XY {resin.xy_offset_mm:+.3f} mm, elephant foot {resin.elephant_foot_mm:.3f} mm")
     if supports:
         extra = f", {supports.skipped} point(s) too close above the model to support" if supports.skipped else ""
         print(f"  supports    {supports.on_plate} on the plate, {supports.on_model} on the model "
@@ -320,6 +351,25 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         print(f"  wrote       {writer.path}")
     print(f"  took        {time.perf_counter() - t0:.1f} s")
     return result
+
+
+def area_analysis(areas: list[float], skip: int) -> dict:
+    """Largest layer and largest layer-to-layer increase (after the first `skip` layers).
+
+    Peel force grows with the area that has to come off the film; a sudden jump
+    in area is where a print is most likely to fail or shift.
+    """
+    a = np.asarray(areas, dtype=float)
+    if len(a) == 0 or a.max() == 0:
+        return {"largest_mm2": 0.0, "largest_layer": None, "largest_increase_mm2": 0.0,
+                "largest_increase_layer": None}
+    big = int(a.argmax())
+    inc = np.diff(a)
+    inc[: max(0, skip - 1)] = 0  # bottom and transition layers grow by design
+    j = int(inc.argmax()) if len(inc) else 0
+    return {"largest_mm2": _round(a[big], 1), "largest_layer": big,
+            "largest_increase_mm2": _round(max(inc[j], 0.0) if len(inc) else 0.0, 1),
+            "largest_increase_layer": j + 1 if len(inc) else None}
 
 
 def _print_issues(issues: list[Issue], limit: int = 5) -> None:
@@ -395,6 +445,43 @@ def cmd_slice(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    from . import calibrate as cal
+
+    resin = load_resin(args.resin, args.set)
+    if args.square or args.base is not None or args.bar is not None:
+        r = cal.compute(args.square, args.base, args.bar, resin.layer_height_mm)
+        for note in r.notes:
+            print(note)
+        lines = []
+        if r.xy_mm is not None:
+            lines.append(f"xy_mm = {r.xy_mm}")
+        if r.elephant_foot_mm is not None:
+            lines.append(f"elephant_foot_mm = {r.elephant_foot_mm}")
+        if lines:
+            print("\nAdd to the resin profile:\n\n[compensation]\n" + "\n".join(lines))
+        if r.bleed_mm is not None:
+            print(f"\n(light bleed {r.bleed_mm} mm: noted for future Z compensation; nothing to set yet)")
+        return 0
+
+    exposures = args.exposures or cal.exposure_series(resin.exposure_s)
+    out = args.output
+    out.mkdir(parents=True, exist_ok=True)
+    code = 0
+    for e in exposures:
+        stl = out / f"calibration-{e:.1f}s.stl"
+        cal.calibration_part(f"{e:.1f}").export(stl)
+        argv = ["slice", str(stl), "-p", args.printer, "-r", args.resin, "-o", str(out),
+                "--aa", str(args.anti_alias), *[a for kv in args.set for a in ("--set", kv)],
+                "--set", f"exposure.normal_s={e}",
+                "--set", "compensation.xy_mm=0", "--set", "compensation.elephant_foot_mm=0"]
+        code = max(code, cmd_slice(build_parser().parse_args(argv)))
+    (out / "README.txt").write_text(cal.INSTRUCTIONS)
+    print(f"\n{len(exposures)} calibration prints in {out}/ ({', '.join(f'{e:.1f} s' for e in exposures)}).")
+    print(f"What to do with them: {out / 'README.txt'}")
+    return code
+
+
 def cmd_info(args: argparse.Namespace) -> int:
     with open(args.file, "rb") as f:
         header = goo.read_header(f)
@@ -442,6 +529,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_profiles()
         if args.command == "info":
             return cmd_info(args)
+        if args.command == "calibrate":
+            return cmd_calibrate(args)
         if args.command == "gui":
             from .gui import run
             return run([str(m) for m in args.models])

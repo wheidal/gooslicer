@@ -38,3 +38,16 @@ bottom_after_retract_s = 0.5
 before_lift_s = 0.0
 after_lift_s = 0.0
 after_retract_s = 0.5
+
+# Outline compensation; measure with `gooslicer calibrate` before changing.
+[compensation]
+xy_mm = 0.0               # grow (+) or shrink (-) every outline; negative fixes oversized parts and small holes
+elephant_foot_mm = 0.0    # extra shrink of the bottom layers, fading out over the transition layers
+
+# Optional: longer wait and slower lift for large layers (uncomment to use).
+# Whether the printer's firmware follows per-layer lift speeds is not confirmed.
+# [dynamic]
+# area_low_mm2 = 200.0
+# area_high_mm2 = 2000.0
+# extra_wait_s = 1.0
+# lift_speed_factor = 0.6

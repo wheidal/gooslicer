@@ -12,6 +12,7 @@ dependencies = [
     "pillow",
     "networkx",
     "opencv-python-headless",
+    "manifold3d",
 ]
 
 [project.scripts]

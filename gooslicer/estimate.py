@@ -18,13 +18,16 @@ class LayerSettings:
     retract: Stages
 
 
-def layer_settings(index: int, resin: Resin) -> LayerSettings:
+def layer_settings(index: int, resin: Resin, area_mm2: float | None = None) -> LayerSettings:
     """Settings for one layer: bottom layers, then transition layers, then normal layers.
 
     Transition exposure steps down from the bottom exposure by
     (bottom - normal) / (bottom_layers + transition_layers + 1) per layer. This
     reproduces CHITUBOX's values in Elegoo's ROOK.goo (2 bottom, 5 transition);
     one file can't tell this formula apart from others, so it's unconfirmed.
+
+    With a [dynamic] table in the resin profile and the layer's area, normal and
+    transition layers get a longer wait before exposure and a slower first lift.
     """
     w = resin.wait
     if index < resin.bottom_layers:
@@ -40,10 +43,18 @@ def layer_settings(index: int, resin: Resin) -> LayerSettings:
             resin.bottom_layers + resin.transition_layers + 1
         )
         exposure = resin.bottom_exposure_s - k * step
+    after_retract, lift = w["after_retract_s"], resin.lift
+    if resin.dynamic and area_mm2 is not None:
+        t = resin.dynamic.amount(area_mm2)
+        after_retract += t * resin.dynamic.extra_wait_s
+        factor = 1 - t * (1 - resin.dynamic.lift_speed_factor)
+        speeds = list(lift.speed_mm_min)
+        speeds[0] = round(speeds[0] * factor, 2)
+        lift = Stages(lift.distance_mm, tuple(speeds))
     return LayerSettings(
         exposure, resin.light_pwm,
-        w["before_lift_s"], w["after_lift_s"], w["after_retract_s"],
-        resin.lift, resin.retract,
+        w["before_lift_s"], w["after_lift_s"], round(after_retract, 3),
+        lift, resin.retract,
     )
 
 
@@ -54,8 +65,10 @@ def layer_time_s(ls: LayerSettings, printer: Printer) -> float:
     )
 
 
-def print_time_s(num_layers: int, resin: Resin, printer: Printer) -> float:
-    return sum(layer_time_s(layer_settings(i, resin), printer) for i in range(num_layers))
+def print_time_s(num_layers: int, resin: Resin, printer: Printer,
+                 areas_mm2: list[float] | None = None) -> float:
+    return sum(layer_time_s(layer_settings(i, resin, areas_mm2[i] if areas_mm2 else None), printer)
+               for i in range(num_layers))
 
 
 def format_duration(seconds: float) -> str:

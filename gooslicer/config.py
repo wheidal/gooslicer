@@ -111,6 +111,24 @@ class Stages:
 
 
 @dataclass(frozen=True)
+class Dynamic:
+    """Per-layer settings that follow the layer's area (bigger layers peel harder).
+
+    Between area_low_mm2 and area_high_mm2, the wait before exposure grows by up
+    to extra_wait_s and the first lift stage slows to lift_speed_factor x speed.
+    """
+    area_low_mm2: float
+    area_high_mm2: float
+    extra_wait_s: float
+    lift_speed_factor: float
+
+    def amount(self, area_mm2: float) -> float:
+        """0 at or below area_low_mm2, 1 at or above area_high_mm2."""
+        span = self.area_high_mm2 - self.area_low_mm2
+        return min(1.0, max(0.0, (area_mm2 - self.area_low_mm2) / span))
+
+
+@dataclass(frozen=True)
 class Resin:
     key: str
     name: str
@@ -131,6 +149,9 @@ class Resin:
     price_per_liter: float
     price_unit: str
     data: dict[str, Any]  # the full profile as loaded
+    xy_offset_mm: float = 0.0  # grow (+) or shrink (-) every layer's outline
+    elephant_foot_mm: float = 0.0  # extra shrink of the bottom layers
+    dynamic: Dynamic | None = None
 
 
 WAIT_KEYS = ("before_lift_s", "after_lift_s", "after_retract_s")
@@ -229,4 +250,21 @@ def load_resin(name: str, overrides: list[str] | None = None) -> Resin:
         price_per_liter=_num(d, "price_per_liter", path, 0, 100000, 0.0),
         price_unit=str(d.get("price_unit", "$/L")),
         data=d,
+        xy_offset_mm=_num(d, "compensation.xy_mm", path, -0.5, 0.5, 0.0),
+        elephant_foot_mm=_num(d, "compensation.elephant_foot_mm", path, 0.0, 1.0, 0.0),
+        dynamic=_dynamic(d, path),
     )
+
+
+def _dynamic(d: dict, path: Path) -> Dynamic | None:
+    if "dynamic" not in d:
+        return None
+    dyn = Dynamic(
+        area_low_mm2=_num(d, "dynamic.area_low_mm2", path, 0, 1e6),
+        area_high_mm2=_num(d, "dynamic.area_high_mm2", path, 0, 1e6),
+        extra_wait_s=_num(d, "dynamic.extra_wait_s", path, 0, 60, 0.0),
+        lift_speed_factor=_num(d, "dynamic.lift_speed_factor", path, 0.1, 1.0, 1.0),
+    )
+    if dyn.area_high_mm2 <= dyn.area_low_mm2:
+        raise ProfileError(f"{path}: dynamic.area_high_mm2 must be larger than dynamic.area_low_mm2")
+    return dyn

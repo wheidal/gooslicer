@@ -8,8 +8,9 @@
 # Before relying on it:
 #   1. Check the label on the bottle and Elegoo's site: Elegoo often prints
 #      recommended exposure settings per printer model on the bottle.
-#   2. Print an exposure test (e.g. a resin exposure range finder) and adjust
-#      exposure.normal_s; try e.g. --set exposure.normal_s=2.2 / 2.8.
+#   2. Run `gooslicer calibrate`, print the five test parts, pick the best
+#      exposure for exposure.normal_s, then measure it and fill in [compensation]
+#      (see calibration/README.txt).
 #   3. Note results here, with the resin temperature (exposure depends on it).
 name = "Elegoo Standard Grey @ 0.05mm"
 placeholder = false
@@ -46,3 +47,16 @@ bottom_after_retract_s = 0.5
 before_lift_s = 0.0
 after_lift_s = 0.0
 after_retract_s = 0.5
+
+# Outline compensation; measure with `gooslicer calibrate` before changing.
+[compensation]
+xy_mm = 0.0               # grow (+) or shrink (-) every outline; negative fixes oversized parts and small holes
+elephant_foot_mm = 0.0    # extra shrink of the bottom layers, fading out over the transition layers
+
+# Optional: longer wait and slower lift for large layers (uncomment to use).
+# Whether the printer's firmware follows per-layer lift speeds is not confirmed.
+# [dynamic]
+# area_low_mm2 = 200.0
+# area_high_mm2 = 2000.0
+# extra_wait_s = 1.0
+# lift_speed_factor = 0.6
