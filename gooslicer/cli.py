@@ -1,0 +1,362 @@
+"""Command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from . import __version__
+from .config import ProfileError, list_profiles, load_printer, load_resin
+from .estimate import format_duration, layer_settings, print_time_s
+from .export import encode_layer, header_fields, layer_definition
+from .formats import goo
+from .checks import Checker, Issue
+from .hollow import HollowError, hollow
+from .mesh import MeshError, load_mesh, place, repair, transform
+from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
+from .render import render_thumbnail
+from .slice import Slicer
+
+DEFAULT_PRINTER = "mars5ultra"
+DEFAULT_RESIN = "elegoo-standard-grey-0.05"
+
+
+def _floats(text: str, n: tuple[int, ...], what: str) -> tuple[float, ...]:
+    try:
+        vals = tuple(float(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{what}: expected numbers separated by commas")
+    if len(vals) not in n:
+        raise argparse.ArgumentTypeError(f"{what}: expected {' or '.join(map(str, n))} values")
+    return vals
+
+
+def _scale(text: str) -> tuple[float, float, float]:
+    v = _floats(text, (1, 3), "--scale")
+    return (v[0],) * 3 if len(v) == 1 else v  # type: ignore[return-value]
+
+
+def _drain_holes(text: str):
+    if text in ("auto", "none"):
+        return text
+    try:
+        return [_floats(part, (3,), "--drain-holes") for part in text.split(";") if part.strip()]
+    except argparse.ArgumentTypeError:
+        raise argparse.ArgumentTypeError("--drain-holes: use auto, none, or X,Y,Z;X,Y,Z") from None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gooslicer", description="Slicer for MSLA resin printers.")
+    p.add_argument("--version", action="version", version=f"gooslicer {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("slice", help="slice STL files into .goo print files")
+    s.add_argument("models", nargs="+", type=Path, metavar="MODEL.stl")
+    s.add_argument("-o", "--output", type=Path, metavar="OUT",
+                   help="output .goo file, or a folder (default: MODEL.goo in the current folder)")
+    s.add_argument("--no-goo", action="store_true", help="don't write a .goo file (previews only)")
+    s.add_argument("-p", "--printer", default=DEFAULT_PRINTER)
+    s.add_argument("-r", "--resin", default=DEFAULT_RESIN)
+    s.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override a resin setting, e.g. exposure.normal_s=2.4 (repeatable)")
+    s.add_argument("--layer-height", type=float, metavar="MM")
+    s.add_argument("--rotate", type=lambda t: _floats(t, (3,), "--rotate"), default=(0.0, 0.0, 0.0),
+                   metavar="X,Y,Z", help="rotation in degrees, applied X then Y then Z")
+    s.add_argument("--scale", type=_scale, default=(1.0, 1.0, 1.0), metavar="F|X,Y,Z")
+    s.add_argument("--move", type=lambda t: _floats(t, (2,), "--move"), default=(0.0, 0.0),
+                   metavar="X,Y", help="model center relative to plate center, mm (default: centered)")
+    s.add_argument("--hollow", type=float, metavar="MM", help="hollow the model, leaving walls this thick")
+    s.add_argument("--drain-holes", type=_drain_holes, default="auto", metavar="auto|none|X,Y,Z;...",
+                   help="drain holes when hollowing (default auto: two near the bottom of each cavity); "
+                        "or points on the surface, in plate mm after placement")
+    s.add_argument("--drain-diameter", type=float, default=3.0, metavar="MM")
+    s.add_argument("--hollow-voxel", type=float, metavar="MM",
+                   help="grid size for hollowing (default: automatic, 0.1-0.25 mm)")
+    s.add_argument("--no-repair", action="store_true", help="don't try to fix the mesh")
+    s.add_argument("--no-checks", action="store_true",
+                   help="skip the island / suction cup / resin trap checks (faster)")
+    s.add_argument("--report", type=Path, metavar="FILE.json", help="write a JSON report of the results")
+    s.add_argument("--strict", action="store_true",
+                   help="exit with code 2 if any check finds a problem")
+    s.add_argument("--preview", type=Path, metavar="DIR",
+                   help="write a contact sheet (and --preview-layers PNGs) here")
+    s.add_argument("--preview-layers", default="", metavar="SPEC",
+                   help="full-size PNGs of these layers: e.g. 0,10,100-120 or every:50 or all")
+
+    i = sub.add_parser("info", help="show what's in a .goo file")
+    i.add_argument("file", type=Path, metavar="FILE.goo")
+    i.add_argument("--check", action="store_true", help="decode every layer and verify checksums")
+    i.add_argument("--export", type=Path, metavar="DIR",
+                   help="save the thumbnails (and --layers PNGs) to this folder")
+    i.add_argument("--layers", default="", metavar="SPEC", help="layers to export as PNG, e.g. 0,100,every:250")
+
+    sub.add_parser("profiles", help="list printer and resin profiles")
+    return p
+
+
+def cmd_profiles() -> int:
+    for kind in ("printers", "resins"):
+        print(f"{kind}:")
+        for name, path in list_profiles(kind).items():
+            print(f"  {name:24} {path}")
+    return 0
+
+
+def _progress(done: int, total: int) -> None:
+    if sys.stderr.isatty():
+        print(f"\r  slicing layer {done}/{total}", end="", file=sys.stderr, flush=True)
+
+
+def output_path(model: Path, args: argparse.Namespace) -> Path:
+    out = args.output
+    if out is None:
+        return Path.cwd() / f"{model.stem}.goo"
+    if out.suffix.lower() == ".goo" and len(args.models) == 1:
+        return out
+    out.mkdir(parents=True, exist_ok=True)
+    return out / f"{model.stem}.goo"
+
+
+def _round(v: float, n: int = 3) -> float:
+    return round(float(v), n)
+
+
+def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir: Path | None) -> dict:
+    """Slice one model. Prints a summary; returns the model's report entry."""
+    t0 = time.perf_counter()
+    result: dict = {"model": str(model)}
+    mesh = load_mesh(model)
+    if not args.no_repair:
+        mesh, rep = repair(mesh)
+        result["repair"] = {**rep.__dict__, "summary": rep.summary()}
+    mesh = place(transform(mesh, args.scale, args.rotate), printer, args.move)
+    lh = args.layer_height or resin.layer_height_mm
+    lo_lh, hi_lh = printer.layer_height_range_mm
+    if not lo_lh <= lh <= hi_lh:
+        raise MeshError(f"layer height {lh} mm is outside the printer's range {lo_lh}-{hi_lh} mm")
+
+    hollowing = None
+    if args.hollow:
+        hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel)
+        result["hollow"] = hollowing.summary() if hollowing else None
+
+    slicer = Slicer(mesh, printer, lh)
+    n = slicer.num_layers
+    full_png = set(parse_layer_spec(args.preview_layers, n)) if preview_dir and args.preview_layers else set()
+    sheet = sheet_idx = None
+    if preview_dir:
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        (x0, y0, _), (x1, y1, _) = mesh.bounds
+        sheet = ContactSheet(printer, (x0, y0, x1, y1))
+        sheet_idx = set(contact_sheet_indices(n))
+    checker = None if args.no_checks else Checker(printer)
+
+    writer = None if args.no_goo else goo.GooWriter(output_path(model, args))
+    lit = 0
+    empty_layers = 0
+    with writer if writer else _NullContext():
+        for layer in slicer:
+            if hollowing:
+                layer = hollowing.apply(layer, printer)
+            count = layer.pixel_count
+            lit += count
+            empty_layers += count == 0
+            if writer:
+                z_top = (layer.index + 1) * lh
+                writer.add_encoded_layer(layer_definition(z_top, layer_settings(layer.index, resin)),
+                                         encode_layer(layer, printer))
+            if checker:
+                checker.add(layer)
+            if sheet is not None and layer.index in sheet_idx:
+                sheet.add(layer)
+            if layer.index in full_png:
+                save_layer_png(layer, printer, preview_dir / f"layer_{layer.index:05d}.png")
+            if layer.index % 25 == 0 or layer.index == n - 1:
+                _progress(layer.index + 1, n)
+        if sys.stderr.isatty():
+            print(file=sys.stderr)
+
+        px, py = printer.pixel_size_mm
+        volume_mm3 = lit * px * py * lh
+        seconds = print_time_s(n, resin, printer)
+        if writer:
+            fields = header_fields(printer, resin, lh, n, seconds, volume_mm3)
+            big = render_thumbnail(mesh, goo.BIG_PREVIEW)
+            small = np.asarray(Image.fromarray(big).resize(goo.SMALL_PREVIEW, Image.Resampling.LANCZOS))
+            writer.finish(fields, small, big)
+    issues: list[Issue] = checker.finish() if checker else []
+
+    size = mesh.bounds[1] - mesh.bounds[0]
+    volume_ml = volume_mm3 / 1000
+    warnings = []
+    if not mesh.is_watertight:
+        warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview")
+    if empty_layers:
+        warnings.append(f"{empty_layers} empty layer(s)")
+    result.update({
+        "output": str(writer.path) if writer else None,
+        "size_mm": [_round(v) for v in size],
+        "layers": n,
+        "layer_height_mm": lh,
+        "volume_ml": _round(volume_ml),
+        "weight_g": _round(volume_ml * resin.density_g_ml),
+        "cost": _round(volume_ml / 1000 * resin.price_per_liter, 2),
+        "price_unit": resin.price_unit,
+        "print_time_s": round(seconds),
+        "checked": checker is not None,
+        "issues": [{k: (_round(v) if isinstance(v, float) else v) for k, v in i.to_dict().items()} for i in issues],
+        "warnings": warnings,
+    })
+
+    print(f"{model}:")
+    print(f"  size        {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} mm")
+    print(f"  layers      {n} @ {lh} mm")
+    print(f"  resin       {volume_ml:.2f} ml, {volume_ml * resin.density_g_ml:.1f} g")
+    print(f"  print time  {format_duration(seconds)} (estimate)")
+    if args.hollow:
+        if hollowing:
+            print(f"  hollowed    {hollowing.cavities} cavit{'y' if hollowing.cavities == 1 else 'ies'}, "
+                  f"{hollowing.cavity_volume_mm3 / 1000:.2f} ml of resin saved, {args.hollow} mm walls")
+            for hole in hollowing.holes:
+                print(f"  drain hole  {hole.describe()}")
+            if not hollowing.holes:
+                print("  warning     no drain holes: the cavity will trap liquid resin")
+        else:
+            print(f"  hollowed    no: nothing is thicker than 2 x {args.hollow} mm walls")
+    if "repair" in result and result["repair"]["summary"] != "nothing to fix":
+        print(f"  repaired    {result['repair']['summary']}")
+    for w in warnings:
+        print(f"  warning     {w}")
+    _print_issues(issues)
+    if sheet is not None:
+        sheet.save(preview_dir / "contact_sheet.png")
+        print(f"  preview     {preview_dir}")
+    if writer:
+        print(f"  wrote       {writer.path}")
+    print(f"  took        {time.perf_counter() - t0:.1f} s")
+    return result
+
+
+def _print_issues(issues: list[Issue], limit: int = 5) -> None:
+    for kind in ("resin_trap", "suction_cup", "island"):
+        found = [i for i in issues if i.kind == kind]
+        if not found:
+            continue
+        name = kind.replace("_", " ") + ("s" if len(found) != 1 else "")
+        print(f"  check       {len(found)} {name}:")
+        for i in sorted(found, key=lambda i: -i.area_mm2)[:limit]:
+            print(f"                {i.describe()}")
+        if len(found) > limit:
+            print(f"                ... and {len(found) - limit} more (see --report)")
+
+
+class _NullContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return None
+
+
+def cmd_slice(args: argparse.Namespace) -> int:
+    printer = load_printer(args.printer)
+    resin = load_resin(args.resin, args.set)
+    if resin.placeholder:
+        print(f"warning: resin profile {resin.key!r} is a placeholder; its settings are not "
+              "verified for any resin", file=sys.stderr)
+    results = []
+    for model in args.models:
+        preview_dir = args.preview
+        if preview_dir and len(args.models) > 1:
+            preview_dir = preview_dir / model.stem
+        try:
+            results.append(slice_one(model, args, printer, resin, preview_dir))
+        except (MeshError, HollowError, ValueError, goo.GooError, OSError) as e:
+            results.append({"model": str(model), "error": str(e)})
+            print(f"error: {model}: {e}", file=sys.stderr)
+
+    if args.report:
+        profile_hash = hashlib.sha256(json.dumps(
+            {"printer": printer.key, "resin": resin.data}, sort_keys=True, default=str).encode()).hexdigest()
+        report = {
+            "gooslicer": __version__,
+            "printer": printer.key,
+            "resin": resin.key,
+            "overrides": args.set,
+            "profile_sha256": profile_hash,
+            "models": results,
+        }
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+
+    if any("error" in r for r in results):
+        return 1
+    if args.strict and any(r.get("issues") for r in results):
+        return 2
+    return 0
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    with open(args.file, "rb") as f:
+        header = goo.read_header(f)
+        h = header.fields
+        print(f"{args.file}:")
+        for key in ("software_info", "printer_name", "profile_name", "file_time"):
+            print(f"  {key:22} {h[key]}")
+        print(f"  {'resolution':22} {h['x_resolution']} x {h['y_resolution']} (mirror x={h['x_mirror']}, y={h['y_mirror']})")
+        print(f"  {'layers':22} {h['total_layers']} @ {h['layer_thickness_mm']:.4g} mm")
+        print(f"  {'exposure':22} {h['exposure_s']:.4g} s, bottom {h['bottom_exposure_s']:.4g} s x {h['bottom_layers']} layers, "
+              f"{h['transition_layers']} transition")
+        print(f"  {'lift / retract':22} {h['lift_distance_mm']:.4g} mm @ {h['lift_speed']:.4g} / "
+              f"{h['retract_distance_mm']:.4g} mm @ {h['retract_speed']:.4g} mm/min")
+        print(f"  {'print time':22} {format_duration(h['printing_time_s'])}")
+        print(f"  {'resin':22} {h['total_volume_mm3'] / 1000:.2f} ml, {h['total_weight_g']:.1f} g")
+
+        want = set(parse_layer_spec(args.layers, h["total_layers"])) if args.layers else set()
+        if args.export:
+            args.export.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(header.small_preview).save(args.export / "thumbnail_small.png")
+            Image.fromarray(header.big_preview).save(args.export / "thumbnail_big.png")
+        if args.check or want:
+            W, H = h["x_resolution"], h["y_resolution"]
+            lit = 0
+            for layer in goo.iter_layers(f, header):
+                if args.check or layer.index in want:
+                    img = goo.decode_image(layer.data, W, H)
+                    lit += int(np.count_nonzero(img))
+                    if layer.index in want and args.export:
+                        Image.fromarray(img).save(args.export / f"layer_{layer.index:05d}.png", optimize=True)
+            ending = f.read()
+            if args.check:
+                if ending != goo.ENDING:
+                    raise goo.GooError("file doesn't end with the GOO ending bytes")
+                print(f"  {'check':22} ok: all layers decode, checksums match, {lit} lit pixels")
+        if args.export:
+            print(f"  {'exported to':22} {args.export}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "profiles":
+            return cmd_profiles()
+        if args.command == "info":
+            return cmd_info(args)
+        return cmd_slice(args)
+    except (ProfileError, goo.GooError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

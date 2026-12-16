@@ -1,0 +1,28 @@
+[project]
+name = "gooslicer"
+version = "0.1.0"
+description = "Command-line slicer for MSLA resin printers (Elegoo .goo format)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "scipy",
+    "trimesh",
+    "pillow",
+    "networkx",
+    "opencv-python-headless",
+]
+
+[project.scripts]
+gooslicer = "gooslicer.cli:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

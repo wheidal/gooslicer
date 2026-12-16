@@ -1,0 +1,40 @@
+# Settings copied from Elegoo's factory ROOK.goo test print for the Mars 5 Ultra
+# (CHITUBOX Basic v2.0.0). Elegoo doesn't say which resin they're for (probably
+# Elegoo Standard or ABS-like). Check your resin's recommended exposure times.
+#
+# The Mars 5 Ultra peels layers by tilting the vat, which is why the lift and
+# retract distances are only 0.05 mm: copy them as they are.
+name = "Elegoo test print @ 0.05mm"
+placeholder = false
+layer_height_mm = 0.05
+bottom_layers = 2
+transition_layers = 5
+density_g_ml = 1.1               # CHITUBOX's weight/volume ratio in ROOK.goo
+price_per_liter = 33.0           # approx., from ROOK.goo
+price_unit = "$/L"
+
+[exposure]
+normal_s = 2.5
+bottom_s = 32.0
+light_pwm = 255
+bottom_light_pwm = 255
+
+[lift]                           # [first stage, second stage]; 0 disables a stage
+distance_mm = [0.05, 0.0]
+speed_mm_min = [65.0, 0.0]
+bottom_distance_mm = [0.05, 0.0]
+bottom_speed_mm_min = [65.0, 0.0]
+
+[retract]
+distance_mm = [0.05, 0.0]
+speed_mm_min = [150.0, 0.0]
+bottom_distance_mm = [0.05, 0.0]
+bottom_speed_mm_min = [150.0, 0.0]
+
+[wait]
+bottom_before_lift_s = 0.0
+bottom_after_lift_s = 0.0
+bottom_after_retract_s = 0.5
+before_lift_s = 0.0
+after_lift_s = 0.0
+after_retract_s = 0.5

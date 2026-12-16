@@ -1,0 +1,249 @@
+"""Print checks run on the sliced layers: islands, suction cups and resin traps.
+
+Layers are checked one at a time, in print order, as they're sliced.
+
+Islands: a solid region (8-connected) with no solid pixel under it in the layer
+below; it would be printed in mid-air. Layer 0 sits on the plate.
+
+Cavities: an empty region inside a layer that's enclosed (4-connected, not
+touching the empty space around the model). Cavities in neighbouring layers that
+overlap are the same 3D cavity (tracked with union-find). A cavity is vented if
+it connects to the empty space around the model in some layer, above or below.
+  - suction cup: while some layer was printed, the cavity was sealed off (by the
+    model or the build plate) from the vat. The vat floor closes it on every
+    peel, so it pulls on the print.
+  - resin trap: the cavity is still sealed when the print is finished; liquid
+    resin stays inside (a hollow model without drain holes, for example).
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+
+import cv2
+import numpy as np
+
+from .config import Printer
+from .slice import Layer
+
+
+
+def _label(mask: np.ndarray, connectivity: int) -> tuple[np.ndarray, int]:
+    """Connected regions of a bool mask: (labels 1..n, 0 = background; n). OpenCV is
+    several times faster than scipy.ndimage.label here."""
+    n, labels = cv2.connectedComponents(mask.view(np.uint8), connectivity=connectivity, ltype=cv2.CV_32S)
+    return labels, n - 1
+# Cavities with a smaller largest cross-section are ignored (pinholes, slicing noise).
+MIN_CAVITY_AREA_MM2 = 0.1
+
+
+@dataclass
+class Issue:
+    kind: str  # "island", "suction_cup" or "resin_trap"
+    layer: int  # first layer where it appears
+    last_layer: int
+    area_mm2: float  # island area / largest cavity cross-section
+    x_mm: float  # plate coordinates (origin at plate center), before mirroring
+    y_mm: float
+
+    def describe(self) -> str:
+        where = f"layer {self.layer}" if self.last_layer == self.layer else f"layers {self.layer}-{self.last_layer}"
+        return f"{self.kind.replace('_', ' ')} at {where}, {self.area_mm2:.2f} mm², x={self.x_mm:.1f} y={self.y_mm:.1f} mm"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class _Cavities:
+    """Union-find over cavity ids, with a 'vented' flag per group.
+
+    Groups are kept apart from the vat: joining every vented cavity to one
+    "outside" node would lump unrelated cavities into one when reporting.
+    """
+
+    def __init__(self) -> None:
+        self.parent: dict[int, int] = {}
+        self.vented: dict[int, bool] = {}
+
+    def add(self, ids) -> None:
+        for i in ids:
+            self.parent[i] = i
+            self.vented[i] = False
+
+    def find(self, a: int) -> int:
+        root = a
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while self.parent[a] != root:
+            self.parent[a], a = root, self.parent[a]
+        return root
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+            self.vented[ra] = self.vented[ra] or self.vented.pop(rb)
+
+    def vent(self, a: int) -> None:
+        self.vented[self.find(a)] = True
+
+    def is_vented(self, a: int) -> bool:
+        return self.vented[self.find(a)]
+
+
+@dataclass
+class _Snapshot:
+    """A layer kept for comparing with the next one."""
+    solid: np.ndarray
+    cavities: np.ndarray  # local cavity numbers 1..count, 0 = none
+    base: int  # global id of local cavity k is base + k
+    count: int
+    row0: int
+    col0: int
+
+
+@dataclass
+class _Record:
+    layer: int
+    area_px: int
+    row: float
+    col: float
+
+
+class Checker:
+    def __init__(self, printer: Printer):
+        self.printer = printer
+        px, py = printer.pixel_size_mm
+        self.pixel_area = px * py
+        self.islands: list[Issue] = []
+        self.uf = _Cavities()
+        self.next_id = 1
+        self.prev: _Snapshot | None = None
+        self.sealed: dict[int, list[_Record]] = {}  # cavity id -> layers where it was sealed
+
+    def _xy(self, row: float, col: float) -> tuple[float, float]:
+        W, H = self.printer.resolution
+        px, py = self.printer.pixel_size_mm
+        return (col + 0.5 - W / 2) * px, (H / 2 - row - 0.5) * py
+
+    def add(self, layer: Layer) -> None:
+        mask = layer.mask
+        cavities, base, count = self._label_cavities(mask)
+        cur = _Snapshot(mask, cavities, base, count, layer.row0, layer.col0)
+        if layer.index > 0:
+            self._find_islands(layer, self.prev)
+        self._link(layer.index, cur, self.prev)
+        self.prev = cur
+
+    def finish(self) -> list[Issue]:
+        """All issues, after the last layer has been added."""
+        if self.prev is not None:  # above the last layer is open vat
+            for k in range(1, self.prev.count + 1):
+                self.uf.vent(self.prev.base + k)
+        groups: dict[int, list[_Record]] = {}
+        for cid, recs in self.sealed.items():
+            groups.setdefault(self.uf.find(cid), []).extend(recs)
+        cavities = []
+        for root, recs in groups.items():
+            biggest = max(recs, key=lambda r: r.area_px)
+            area = biggest.area_px * self.pixel_area
+            if area < MIN_CAVITY_AREA_MM2:
+                continue
+            kind = "suction_cup" if self.uf.vented[root] else "resin_trap"
+            x, y = self._xy(biggest.row, biggest.col)
+            cavities.append(Issue(kind, min(r.layer for r in recs), max(r.layer for r in recs), area, x, y))
+        return sorted(self.islands + cavities, key=lambda i: (i.layer, i.kind))
+
+    # -- islands
+
+    def _find_islands(self, layer: Layer, prev: _Snapshot | None) -> None:
+        mask = layer.mask
+        if not mask.any():
+            return
+        labels, n = _label(mask, 8)
+        below = _window(prev, layer.row0, layer.col0, *mask.shape) if prev else np.zeros_like(mask)
+        supported = np.bincount(labels[mask & below], minlength=n + 1) > 0
+        supported[0] = True
+        if supported.all():
+            return
+        areas = np.bincount(labels.ravel(), minlength=n + 1)
+        rows, cols = np.indices(mask.shape)
+        rsum = np.bincount(labels.ravel(), weights=rows.ravel(), minlength=n + 1)
+        csum = np.bincount(labels.ravel(), weights=cols.ravel(), minlength=n + 1)
+        for i in np.flatnonzero(~supported):
+            x, y = self._xy(layer.row0 + rsum[i] / areas[i], layer.col0 + csum[i] / areas[i])
+            self.islands.append(Issue("island", layer.index, layer.index, areas[i] * self.pixel_area, x, y))
+
+    # -- cavities
+
+    def _label_cavities(self, mask: np.ndarray) -> tuple[np.ndarray, int, int]:
+        """Enclosed empty regions of a layer: (local numbers 1..count, global base, count)."""
+        base = self.next_id - 1
+        if mask.size == 0:
+            return np.zeros(mask.shape, dtype=np.int32), base, 0
+        # A one-pixel empty border joins all the open space around the model into one region.
+        labels, n = _label(np.pad(~mask, 1, constant_values=True), 4)
+        open_label = labels[0, 0]
+        labels = labels[1:-1, 1:-1]
+        # Renumber so the enclosed regions are 1..n-1 and the open region is 0.
+        local = labels.copy()
+        local[labels == open_label] = 0
+        local[labels > open_label] -= 1
+        count = max(n - 1, 0)
+        self.uf.add(range(self.next_id, self.next_id + count))
+        self.next_id += count
+        return local, base, count
+
+    def _link(self, index: int, cur: _Snapshot, prev: _Snapshot | None) -> None:
+        if prev is not None and (cur.count or prev.count):
+            r0, c0, r1, c1 = _union_box(cur, prev)
+            h, w = r1 - r0, c1 - c0
+            cc = _window(cur, r0, c0, h, w, cavities=True)
+            pc = _window(prev, r0, c0, h, w, cavities=True)
+            c_open = ~_window(cur, r0, c0, h, w) & (cc == 0)
+            p_open = ~_window(prev, r0, c0, h, w) & (pc == 0)
+            if cur.count and prev.count:  # overlapping cavities are one 3D cavity
+                both = (cc > 0) & (pc > 0)
+                key = cc[both].astype(np.int64) * (prev.count + 1) + pc[both]
+                hits = np.flatnonzero(np.bincount(key, minlength=(cur.count + 1) * (prev.count + 1)))
+                for k in hits:
+                    a, b = divmod(int(k), prev.count + 1)
+                    self.uf.union(cur.base + a, prev.base + b)
+            # Open below / open above: cavity pixels over the open region of the other layer.
+            for cav, snap, other_open in ((cc, cur, p_open), (pc, prev, c_open)):
+                if snap.count:
+                    vented = np.bincount(cav[(cav > 0) & other_open], minlength=snap.count + 1)
+                    for k in np.flatnonzero(vented):
+                        self.uf.vent(snap.base + int(k))
+        # Layer 0's cavities are closed below by the build plate.
+
+        if not cur.count:
+            return
+        sealed = [k for k in range(1, cur.count + 1) if not self.uf.is_vented(cur.base + k)]
+        if not sealed:
+            return
+        flat = cur.cavities.ravel()
+        counts = np.bincount(flat, minlength=cur.count + 1)
+        rows, cols = np.divmod(np.arange(flat.size), cur.cavities.shape[1])
+        rsum = np.bincount(flat, weights=rows, minlength=cur.count + 1)
+        csum = np.bincount(flat, weights=cols, minlength=cur.count + 1)
+        for k in sealed:
+            rec = _Record(index, int(counts[k]), cur.row0 + rsum[k] / counts[k], cur.col0 + csum[k] / counts[k])
+            self.sealed.setdefault(cur.base + k, []).append(rec)
+
+
+def _union_box(a: _Snapshot, b: _Snapshot | None) -> tuple[int, int, int, int]:
+    boxes = [(s.row0, s.col0, s.row0 + s.solid.shape[0], s.col0 + s.solid.shape[1]) for s in (a, b) if s is not None]
+    return (min(x[0] for x in boxes), min(x[1] for x in boxes), max(x[2] for x in boxes), max(x[3] for x in boxes))
+
+
+def _window(snap, row0: int, col0: int, h: int, w: int, cavities: bool = False) -> np.ndarray:
+    """A snapshot's (or layer's) solid mask or cavity ids inside the given window of the LCD."""
+    src = snap.cavities if cavities else (snap.solid if isinstance(snap, _Snapshot) else snap.mask)
+    out = np.zeros((h, w), dtype=src.dtype)
+    sh, sw = src.shape
+    r0, c0 = max(row0, snap.row0), max(col0, snap.col0)
+    r1, c1 = min(row0 + h, snap.row0 + sh), min(col0 + w, snap.col0 + sw)
+    if r1 > r0 and c1 > c0:
+        out[r0 - row0 : r1 - row0, c0 - col0 : c1 - col0] = src[r0 - snap.row0 : r1 - snap.row0, c0 - snap.col0 : c1 - snap.col0]
+    return out

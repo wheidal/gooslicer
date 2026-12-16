@@ -1,0 +1,15 @@
+# Elegoo Mars 5 Ultra. Hardware values from Elegoo's product page; file values
+# confirmed against Elegoo's factory ROOK.goo (made with CHITUBOX Basic v2.0.0).
+name = "Elegoo Mars 5 Ultra"
+format = "goo"
+resolution = [8520, 4320]          # LCD width x height, pixels
+pixel_size_mm = [0.018, 0.018]     # X, Y
+build_volume_mm = [153.36, 77.76, 165.0]
+layer_height_range_mm = [0.01, 0.2]
+mirror_x = true                    # CHITUBOX mirrors X for this printer
+mirror_y = false
+goo_printer_name = "ELEGOO Mars 5 Ultra"   # written to the file's printer name/type fields
+# Per-layer time not covered by exposure, waits and lift/retract moves (the
+# tilt-release cycle). Fitted to CHITUBOX's 5881 s estimate for ROOK.goo; this
+# reproduces CHITUBOX's estimate, not a measured print time.
+extra_layer_time_s = 2.6637

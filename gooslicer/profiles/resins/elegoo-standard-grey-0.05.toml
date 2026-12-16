@@ -1,0 +1,48 @@
+# ELEGOO Standard Photopolymer Resin, Grey (405 nm), on the Mars 5 Ultra, 0.05 mm layers.
+#
+# STARTING POINT, NOT YET CALIBRATED. No Elegoo-published Mars 5 Ultra settings
+# for this resin were found online (December 2026). These values come from
+# Elegoo's factory ROOK.goo test file for this printer (CHITUBOX Basic v2.0.0),
+# which is the best available evidence for what Elegoo expects on this machine.
+#
+# Before relying on it:
+#   1. Check the label on the bottle and Elegoo's site: Elegoo often prints
+#      recommended exposure settings per printer model on the bottle.
+#   2. Print an exposure test (e.g. a resin exposure range finder) and adjust
+#      exposure.normal_s; try e.g. --set exposure.normal_s=2.2 / 2.8.
+#   3. Note results here, with the resin temperature (exposure depends on it).
+name = "Elegoo Standard Grey @ 0.05mm"
+placeholder = false
+layer_height_mm = 0.05
+bottom_layers = 2
+transition_layers = 5
+density_g_ml = 1.1        # typical for Elegoo Standard; CHITUBOX's ROOK.goo uses 1.1
+price_per_liter = 0.0     # enter what you paid per liter to get cost estimates
+price_unit = "$/L"
+
+[exposure]
+normal_s = 2.5
+bottom_s = 32.0
+light_pwm = 255
+bottom_light_pwm = 255
+
+# The Mars 5 Ultra peels by tilting the vat; CHITUBOX writes 0.05 mm moves.
+[lift]                    # [first stage, second stage]; 0 disables a stage
+distance_mm = [0.05, 0.0]
+speed_mm_min = [65.0, 0.0]
+bottom_distance_mm = [0.05, 0.0]
+bottom_speed_mm_min = [65.0, 0.0]
+
+[retract]
+distance_mm = [0.05, 0.0]
+speed_mm_min = [150.0, 0.0]
+bottom_distance_mm = [0.05, 0.0]
+bottom_speed_mm_min = [150.0, 0.0]
+
+[wait]
+bottom_before_lift_s = 0.0
+bottom_after_lift_s = 0.0
+bottom_after_retract_s = 0.5
+before_lift_s = 0.0
+after_lift_s = 0.0
+after_retract_s = 0.5
