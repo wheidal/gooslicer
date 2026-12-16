@@ -240,3 +240,49 @@ def test_large_area_jump_warning(tmp_path):
     rep = tmp_path / "r.json"
     assert main(["slice", str(tmp_path / "shelf.stl"), "--no-goo", "--no-checks", "--report", str(rep)]) == 0
     assert any("peels hard" in w for w in json.loads(rep.read_text())["models"][0]["warnings"])
+
+
+def test_raft_label(tmp_path, printer):
+    from gooslicer.label import _boxes, text_bitmap
+    bm = text_bitmap("AB 12", 2.5)
+    assert abs(bm.shape[0] * 0.1 - 2.5) < 0.6
+    # The boxes cover exactly the lit pixels.
+    cover = np.zeros_like(bm)
+    for r0, r1, c0, c1 in _boxes(bm):
+        assert not cover[r0:r1, c0:c1].any()
+        cover[r0:r1, c0:c1] = True
+    assert (cover == bm).all()
+    s = SupportSettings(label="TEST 2.5s", plate_xy_mm=(153.36, 77.76))
+    model = lift(place(trimesh.creation.box([12, 12, 3]), printer), s)
+    r = generate(model, s)
+    assert r.labelled
+    lo, hi = r.mesh.bounds
+    assert lo[1] < model.bounds[0][1] - 4  # the tab sticks out in front of the raft
+    # At the plate's front edge the tab goes to the back instead.
+    edge = lift(place(trimesh.creation.box([12, 12, 3]), printer, (0, -28)), s)
+    r = generate(edge, s)
+    assert r.labelled and r.mesh.bounds[0][1] > -77.76 / 2 - 0.01 and r.mesh.bounds[1][1] > edge.bounds[1][1] + 4
+    assert not generate(model, SupportSettings()).labelled
+
+
+def test_label_letters_have_no_enclosed_holes():
+    import cv2
+    from gooslicer.label import text_bitmap
+    bm = text_bitmap("ROOK 2.5s 08-16 ABDPQ@", 2.5)
+    empty = np.pad(~bm, 1, constant_values=True).astype(np.uint8)
+    n, _ = cv2.connectedComponents(empty, connectivity=4)
+    assert n == 2  # just the outside
+
+
+def test_contact_neck():
+    from gooslicer.supports import contact
+    s = SupportSettings()
+    pieces = contact(np.array([0, 0, 8.0]), 10.0, 0.6, 0.25, s)
+    m = trimesh.util.concatenate(pieces)
+
+    def width(z):
+        sec = m.section([0, 0, 1], [0, 0, z])
+        return float(np.ptp(sec.vertices[:, 0]))
+    assert width(9.7) < width(9.4) and width(9.7) < width(10.2)  # narrowest just under the surface
+    assert abs(width(9.7) - 2 * 0.25 * 0.75) < 0.02
+    assert len(contact(np.array([0, 0, 8.0]), 10.0, 0.6, 0.25, SupportSettings(neck_ratio=1.0))) == 1

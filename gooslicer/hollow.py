@@ -60,6 +60,8 @@ class Hollowing:
     cavities: int = 0
     cavity_volume_mm3: float = 0.0
     wall_mm: float = 0.0
+    lattice_cell_mm: float = 0.0  # 0 = an empty cavity; else a lattice of this cell size inside
+    lattice_strut_mm: float = 1.0
 
     def apply(self, layer: Layer, printer: Printer) -> Layer:
         """Remove the cavity and the drain holes from a full-resolution layer."""
@@ -86,6 +88,11 @@ class Hollowing:
 
         for hole in self.holes:
             _mark_hole(remove, hole, xs, ys, layer.z)
+        if self.lattice_cell_mm > 0 and remove.any():
+            # The lattice stays, in the cavity and where drain holes pass: a strut cut by
+            # a hole would hang in mid-air above it. The holes stay open around the struts.
+            c = self.lattice_cell_mm
+            remove &= ~lattice_mask(xs + c / 2, ys + c / 2, layer.z, c, self.lattice_strut_mm / 2)
         if not remove.any():
             return layer
         gray = None if layer.gray is None else np.where(remove, 0, layer.gray).astype(np.uint8)
@@ -94,11 +101,33 @@ class Hollowing:
     def summary(self) -> dict:
         return {
             "wall_mm": self.wall_mm,
+            "lattice_cell_mm": self.lattice_cell_mm,
             "voxel_mm": round(self.pitch, 4),
             "cavities": self.cavities,
             "cavity_volume_ml": round(self.cavity_volume_mm3 / 1000, 3),
             "drain_holes": [h.to_dict() for h in self.holes],
         }
+
+
+def lattice_mask(xs: np.ndarray, ys: np.ndarray, z: float, cell: float, r: float) -> np.ndarray:
+    """Where the inside lattice is, in one layer: (len(ys), len(xs)) bool.
+
+    Vertical pillars on a cell x cell grid, joined by struts leaning 45 degrees in
+    the X-Z and Y-Z planes through the pillars (an X between each pair of
+    neighbouring pillars, in every cell height). Every strut leans at most 45
+    degrees, so each layer of it rests on the one below (no islands), and the
+    space around stays one connected volume, so resin drains out.
+    """
+    def wrap(a, b):  # distance on a circle of length `cell`
+        d = np.abs(a - b) % cell
+        return np.minimum(d, cell - d)
+    zz = z % cell
+    rd = r * math.sqrt(2)  # a 45 degree strut cut flat is sqrt(2) times as long
+    du, dv = wrap(xs, 0.0), wrap(ys, 0.0)
+    pillars = du[None, :] ** 2 + dv[:, None] ** 2 < r * r
+    diag_u = np.minimum(wrap(xs, zz), wrap(xs, cell - zz)) < rd  # struts in the X-Z planes
+    diag_v = np.minimum(wrap(ys, zz), wrap(ys, cell - zz)) < rd  # struts in the Y-Z planes
+    return pillars | ((dv < r)[:, None] & diag_u[None, :]) | (diag_v[:, None] & (du < r)[None, :])
 
 
 def _mark_hole(remove: np.ndarray, hole: DrainHole, xs: np.ndarray, ys: np.ndarray, z: float) -> None:

@@ -29,6 +29,8 @@ RESIN_FIELDS = [
     ("compensation", "xy_mm", "XY compensation (mm)", float),
     ("compensation", "elephant_foot_mm", "Elephant foot (mm)", float),
     ("compensation", "z_bleed_mm", "Light bleed (mm)", float),
+    ("compensation", "shrink_xy_percent", "Shrinkage across (%)", float),
+    ("compensation", "shrink_z_percent", "Shrinkage in height (%)", float),
     ("", "density_g_ml", "Density (g/ml)", float),
     ("", "bottle_g", "Bottle size (g)", float),
 ]

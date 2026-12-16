@@ -14,6 +14,7 @@ dependencies = [
     "opencv-python-headless",
     "manifold3d",
     "lxml",
+    "PyMCubes",
 ]
 
 [project.scripts]

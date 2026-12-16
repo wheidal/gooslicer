@@ -49,6 +49,8 @@ class SupportSettings:
     base_height_mm: float = 0.6
     tip_length_mm: float = 2.0
     penetration_mm: float = 0.3  # how far a tip reaches into the model
+    neck_ratio: float = 0.75  # the tip's narrowest point, as a share of its width at the model (1 = no neck)
+    neck_depth_mm: float = 0.3  # ... this far below the model's surface, so it snaps off there
     load_sizing: bool = True  # thicker pillars/tips for supports that carry more overhang
     raft: bool = True
     raft_thickness_mm: float = 0.8
@@ -61,6 +63,9 @@ class SupportSettings:
     brace_interval_mm: float = 10.0  # height between braces on one pair of pillars
     branching: bool = False
     branch_cell_mm: float = 6.0  # supports in one cell of this size may share a trunk
+    label: str = ""  # raised text on a tab at the edge of the biggest raft ("" = none)
+    label_height_mm: float = 2.5
+    plate_xy_mm: tuple[float, float] | None = None  # build plate size, to keep the tab on it
 
     @property
     def floor(self) -> float:
@@ -70,6 +75,8 @@ class SupportSettings:
     def check(self) -> None:
         if not 0 < self.overhang_deg < 90:
             raise MeshError("support overhang angle must be between 0 and 90 degrees")
+        if not 0.3 <= self.neck_ratio <= 1.0:
+            raise MeshError("--neck must be between 0.3 and 1")
         if self.spacing_mm <= 0 or self.tip_diameter_mm <= 0 or self.pillar_diameter_mm <= 0:
             raise MeshError("support sizes must be positive")
         need = self.floor + self.base_height_mm + self.tip_length_mm
@@ -88,10 +95,27 @@ class SupportResult:
     branched: int = 0  # branching: supports that hang off a trunk
     rafts: int = 0
     contacts: list = field(default_factory=list)  # (x, y, z) where each support touches the model
+    labelled: bool = False  # the raft has a label tab
 
     def summary(self) -> dict:
         return {"on_plate": self.on_plate, "on_model": self.on_model, "skipped": self.skipped,
                 "braces": self.braces, "trunks": self.trunks, "branched": self.branched, "rafts": self.rafts}
+
+
+def contact(start: np.ndarray, surface_z: float, r_start: float, r_tip: float, s: "SupportSettings",
+            up: bool = True) -> list:
+    """A contact tip from `start` (radius r_start) to slightly inside the model at
+    surface_z. With a neck: narrowest neck_depth below the surface, widening again
+    to r_tip into the model, so it breaks off under the surface (a nub to sand,
+    not a pit in the model)."""
+    sign = 1.0 if up else -1.0
+    top = np.array([start[0], start[1], surface_z + sign * s.penetration_mm])
+    gap = abs(surface_z - start[2])
+    if s.neck_ratio >= 1.0 or gap <= s.neck_depth_mm * 2:
+        return [m for m in (frustum(start, top, r_start, r_tip),) if m is not None]
+    neck = np.array([start[0], start[1], surface_z - sign * s.neck_depth_mm])
+    r_neck = max(0.12, r_tip * s.neck_ratio)
+    return [m for m in (frustum(start, neck, r_start, r_neck), frustum(neck, top, r_neck, r_tip)) if m is not None]
 
 
 def frustum(a: np.ndarray, b: np.ndarray, ra: float, rb: float, sections: int = 10) -> trimesh.Trimesh | None:
@@ -298,7 +322,6 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None,
         k = math.sqrt(load) / s.spacing_mm if s.load_sizing else 1.0
         rt = s.tip_diameter_mm / 2 * min(max(k, 1.0), 1.5)
         rp = s.pillar_diameter_mm / 2 * min(max(k, 1.0), 1.75)
-        top = np.array([x, y, z + s.penetration_mm])
         hit = cols.hit_below(x, y, z - 1e-3)
         if hit is None:  # nothing below: stand on the raft or plate
             q = z - s.tip_length_mm
@@ -317,11 +340,11 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None,
         contacts.append((float(x), float(y), float(z)))
         if gap < 2 * s.tip_length_mm + 0.5:  # short strut: a tip at each end
             mid = np.array([x, y, (z + z_hit) / 2])
-            pieces = [frustum(anchor, mid, rt, rp), frustum(mid, top, rp, rt)]
+            pieces = [frustum(anchor, mid, rt, rp), *contact(mid, z, rp, rt, s)]
         else:
             q = np.array([x, y, z - s.tip_length_mm])
             foot = np.array([x, y, z_hit + s.tip_length_mm])
-            pieces = [frustum(q, top, rp, rt), frustum(foot, q, rp, rp), frustum(anchor, foot, rt, rp)]
+            pieces = [*contact(q, z, rp, rt, s), frustum(foot, q, rp, rp), frustum(anchor, foot, rt, rp)]
         on_model += 1
         parts += [m for m in pieces if m is not None]
 
@@ -330,7 +353,7 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None,
     columns: list[tuple[float, float, float, float]] = []  # x, y, top z, radius of each pillar
     for sp in plate:
         q = np.array([sp.x, sp.y, sp.q])
-        parts.append(frustum(q, np.array([sp.x, sp.y, sp.z + s.penetration_mm]), sp.r_pillar, sp.r_tip))
+        parts += contact(q, sp.z, sp.r_pillar, sp.r_tip, s)
         if sp.trunk < 0:
             columns.append((sp.x, sp.y, sp.q, sp.r_pillar))
     for t in trunks:
@@ -346,11 +369,13 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None,
 
     braces = _braces(columns, cols, s, parts) if s.bracing else 0
     rafts = _rafts(columns, s, parts) if s.raft and columns else 0
+    labelled = bool(rafts and s.label and _label_tab(columns, s, parts))
     parts = [m for m in parts if m is not None]
     mesh = trimesh.util.concatenate(parts) if parts else None
     contacts += [(sp.x, sp.y, sp.z) for sp in plate]
     return SupportResult(mesh, len(plate), on_model, skipped, braces=braces, trunks=len(trunks),
-                         branched=sum(len(t["members"]) for t in trunks), rafts=rafts, contacts=contacts)
+                         branched=sum(len(t["members"]) for t in trunks), rafts=rafts, contacts=contacts,
+                         labelled=labelled)
 
 
 def _branch(plate: list[_Support], cols: Columns, s: SupportSettings) -> list[dict]:
@@ -418,6 +443,38 @@ def _braces(columns, cols: Columns, s: SupportSettings, parts: list) -> int:
             z += max(span, s.brace_interval_mm)
             frm, to = to, frm
     return count
+
+
+def _label_tab(columns, s: SupportSettings, parts: list) -> bool:
+    """A tab sticking out of the raft's front (or back) edge, with the label raised on it.
+    The tab is outside the support pads, so the text stays readable."""
+    from .label import text_mesh, text_size_mm
+    xy = np.array([(c[0], c[1]) for c in columns])
+    pad = max(s.base_diameter_mm / 2, 2 * max(c[3] for c in columns)) + s.raft_margin_mm
+    tw, th = text_size_mm(s.label, s.label_height_mm)
+    tab_w, tab_h = tw + 2.0, th + 2.0
+    lo, hi = xy.min(axis=0) - pad, xy.max(axis=0) + pad
+    cx = float(np.clip((lo[0] + hi[0]) / 2, *sorted([lo[0] + tab_w / 2, hi[0] - tab_w / 2])))
+    if s.plate_xy_mm:
+        half_x, half_y = s.plate_xy_mm[0] / 2 - 0.5, s.plate_xy_mm[1] / 2 - 0.5
+        cx = float(np.clip(cx, -half_x + tab_w / 2, half_x - tab_w / 2))
+    else:
+        half_y = float("inf")
+    # Front (-Y) edge if there's room on the plate, else the back.
+    near = xy[:, 1].min() - pad + 0.5  # overlap the raft a little
+    if near - tab_h >= -half_y:
+        y0, y1 = near - tab_h, near + 0.5
+    else:
+        far = xy[:, 1].max() + pad - 0.5
+        if far + tab_h > half_y:
+            return False
+        y0, y1 = far - 0.5, far + tab_h
+    t = s.raft_thickness_mm
+    tab = trimesh.creation.box(extents=[tab_w, y1 - y0, t])
+    tab.apply_translation([cx, (y0 + y1) / 2, t / 2])
+    text = text_mesh(s.label, s.label_height_mm, t - 0.01, t + 0.4, (cx, (y0 + y1) / 2 - 0.25))
+    parts += [tab] + ([text] if text is not None else [])
+    return True
 
 
 def _rafts(columns, s: SupportSettings, parts: list) -> int:

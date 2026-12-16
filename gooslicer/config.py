@@ -153,6 +153,8 @@ class Resin:
     xy_offset_mm: float = 0.0  # grow (+) or shrink (-) every layer's outline
     elephant_foot_mm: float = 0.0  # extra shrink of the bottom layers
     z_bleed_mm: float = 0.0  # how far light bleed thickens surfaces facing the plate
+    shrink_xy_percent: float = 0.0  # curing shrinkage: models are scaled up to make up for it
+    shrink_z_percent: float = 0.0
     dynamic: Dynamic | None = None
 
 
@@ -259,6 +261,8 @@ def resin_from_file(path: Path, name: str, overrides: list[str] | None = None) -
         xy_offset_mm=_num(d, "compensation.xy_mm", path, -0.5, 0.5, 0.0),
         elephant_foot_mm=_num(d, "compensation.elephant_foot_mm", path, 0.0, 1.0, 0.0),
         z_bleed_mm=_num(d, "compensation.z_bleed_mm", path, 0.0, 1.0, 0.0),
+        shrink_xy_percent=_num(d, "compensation.shrink_xy_percent", path, -5.0, 5.0, 0.0),
+        shrink_z_percent=_num(d, "compensation.shrink_z_percent", path, -5.0, 5.0, 0.0),
         dynamic=_dynamic(d, path),
     )
 

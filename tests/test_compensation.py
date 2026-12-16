@@ -169,3 +169,25 @@ def box_at(size, at):
 def test_calibrate_results_include_bleed(capsys):
     assert main(["calibrate", "--bar", "1.15"]) == 0
     assert "z_bleed_mm = 0.15" in capsys.readouterr().out
+
+
+def test_shrinkage_from_two_sizes():
+    from gooslicer.calibrate import compute
+    # A part that shrank 0.5 % and grew 40 µm per edge.
+    k, g = 0.005, 0.04
+    r = compute(square_mm=(10 * (1 - k) + 2 * g,) * 2, base_top_mm=44 * (1 - k) + 2 * g,
+                base_mm=44 * (1 - k) + 2 * g + 0.3, height_mm=6 * (1 - 0.004))
+    assert abs(r.shrink_xy_percent - 0.5) < 0.01 and abs(r.xy_mm + 0.04) < 0.001
+    assert abs(r.elephant_foot_mm - 0.15) < 0.001 and abs(r.shrink_z_percent - 0.4) < 0.01
+
+
+def test_shrinkage_scales_the_model(tmp_path):
+    import json
+    import trimesh
+    from gooslicer.cli import main
+    trimesh.creation.box([20, 20, 10]).export(tmp_path / "b.stl")
+    rep = tmp_path / "r.json"
+    assert main(["slice", str(tmp_path / "b.stl"), "--no-goo", "--no-checks", "--report", str(rep),
+                 "--set", "compensation.shrink_xy_percent=1", "--set", "compensation.shrink_z_percent=2"]) == 0
+    x, y, z = json.loads(rep.read_text())["models"][0]["size_mm"]
+    assert abs(x - 20 / 0.99) < 1e-3 and abs(z - 10 / 0.98) < 1e-3

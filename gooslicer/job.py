@@ -105,11 +105,20 @@ class Prepared:
         return self.mesh
 
 
+def default_label(models: list[Path], resin) -> str:
+    """Name, exposure and date: enough to tell test prints apart."""
+    import datetime
+    names = list(dict.fromkeys(Path(m).stem for m in models))
+    name = names[0] if len(names) == 1 else f"{names[0]}+{len(names) - 1}"
+    return f"{name[:14]} {resin.exposure_s:g}s {datetime.date.today():%m-%d}"
+
+
 def support_settings(args: argparse.Namespace) -> SupportSettings:
     s = SupportSettings(overhang_deg=args.support_angle, spacing_mm=args.support_spacing,
                         lift_mm=args.lift, tip_diameter_mm=args.tip_diameter,
                         pillar_diameter_mm=args.support_diameter, raft=not args.no_raft,
-                        bracing=not args.no_bracing, branching=args.branching)
+                        bracing=not args.no_bracing, branching=args.branching,
+                        neck_ratio=getattr(args, "neck", 0.75))
     s.check()
     return s
 
@@ -125,6 +134,16 @@ def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
             mesh, rep = repair(mesh)
             result.setdefault("repair", {})[str(path)] = {**rep.__dict__, "summary": rep.summary()}
         mesh = transform(mesh, args.scale, args.rotate)
+        if getattr(args, "remesh", None) is not None:
+            from .remesh import choose_pitch, describe, remesh
+            pitch = choose_pitch(mesh, args.remesh or None)
+            rebuilt = remesh(mesh, printer, pitch)
+            result.setdefault("remesh", {})[str(path)] = describe(mesh, rebuilt, pitch)
+            mesh = rebuilt
+        if resin.shrink_xy_percent or resin.shrink_z_percent:  # make up for curing shrinkage
+            sxy, sz = 1 / (1 - resin.shrink_xy_percent / 100), 1 / (1 - resin.shrink_z_percent / 100)
+            mesh = mesh.copy()
+            mesh.apply_transform(np.diag([sxy, sxy, sz, 1.0]))
         # Too big however it's turned: say so now, before working on it.
         longest, reach = float(mesh.extents.max()), float(np.linalg.norm(printer.build_volume_mm))
         if longest > reach:
@@ -148,12 +167,17 @@ def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
         result["placements"] = [pl.to_dict() for pl in placements]
     lh = args.layer_height or resin.layer_height_mm
     lo_lh, hi_lh = printer.layer_height_range_mm
+    if getattr(args, "lattice", None) and not args.hollow:
+        raise MeshError("--lattice goes with --hollow (it fills the cavity)")
     if not lo_lh <= lh <= hi_lh:
         raise MeshError(f"layer height {lh} mm is outside the printer's range {lo_lh}-{hi_lh} mm")
 
     sset = None
     if args.supports:
         sset = support_settings(args)
+        sset.plate_xy_mm = tuple(printer.build_volume_mm[:2])
+        if not getattr(args, "no_label", False):
+            sset.label = getattr(args, "label", None) or default_label(models, resin)
         mesh = lift_model(mesh, sset)
         if mesh.bounds[1][2] > printer.build_volume_mm[2]:
             raise MeshError(f"with a {args.lift} mm lift the model is {mesh.bounds[1][2]:.1f} mm tall; "
@@ -165,6 +189,12 @@ def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
         # the bottom, where the supports hold the model.
         hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel,
                            max_slope_deg=35.0 if sset else 65.0)
+        lattice = getattr(args, "lattice", None)
+        if hollowing and lattice:
+            strut = getattr(args, "lattice_strut", 1.0)
+            if not 0.3 <= strut <= lattice / 3:
+                raise MeshError("lattice struts must be at least 0.3 mm and at most a third of the cell")
+            hollowing.lattice_cell_mm, hollowing.lattice_strut_mm = float(lattice), float(strut)
         result["hollow"] = hollowing.summary() if hollowing else None
 
     job = Prepared(mesh, lh, None, sset, hollowing, result, edits)

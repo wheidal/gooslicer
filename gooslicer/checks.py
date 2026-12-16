@@ -33,8 +33,10 @@ def _label(mask: np.ndarray, connectivity: int) -> tuple[np.ndarray, int]:
     several times faster than scipy.ndimage.label here."""
     n, labels = cv2.connectedComponents(mask.view(np.uint8), connectivity=connectivity, ltype=cv2.CV_32S)
     return labels, n - 1
-# Cavities with a smaller largest cross-section are ignored (pinholes, slicing noise).
-MIN_CAVITY_AREA_MM2 = 0.1
+# Cavities with a smaller largest cross-section are ignored (pinholes, slicing noise, and
+# slivers pinched off where a hollow model's lattice meets its wall): a 0.5 x 0.5 mm
+# pocket holds no suction worth reporting.
+MIN_CAVITY_AREA_MM2 = 0.25
 # ... and cavities only 1-2 layers deep (pockets between overlapping support pads
 # on a raft, for example): too shallow to hold suction or a useful amount of resin.
 MIN_CAVITY_LAYERS = 3

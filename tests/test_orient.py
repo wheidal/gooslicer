@@ -46,3 +46,19 @@ def test_tiny_and_huge_models(tmp_path):
     huge = trimesh.creation.box([3000, 300, 2000])  # a file in the wrong units
     huge.export(tmp_path / "huge.stl")
     assert main(["slice", str(tmp_path / "huge.stl"), "--orient", "--no-goo"]) == 1
+
+
+def test_flat_bottom_not_left_landing_at_once(tmp_path):
+    import json
+    import trimesh
+    from gooslicer.cli import main
+    trimesh.creation.cylinder(radius=15, height=4).export(tmp_path / "disc.stl")
+    rep = tmp_path / "r.json"
+    assert main(["slice", str(tmp_path / "disc.stl"), "--supports", "--no-goo", "--no-checks",
+                 "--report", str(rep)]) == 0
+    assert any("peels hard" in w for w in json.loads(rep.read_text())["models"][0]["warnings"])
+    assert main(["slice", str(tmp_path / "disc.stl"), "--supports", "--orient", "--no-goo", "--no-checks",
+                 "--report", str(rep)]) == 0
+    r = json.loads(rep.read_text())["models"][0]
+    assert r["orientation"][str(tmp_path / "disc.stl")]["changed"]
+    assert not any("peels hard" in w for w in r["warnings"])

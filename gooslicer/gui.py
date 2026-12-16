@@ -54,6 +54,8 @@ class Options:
     overrides: str = ""  # KEY=VALUE KEY=VALUE ...
     output_dir: str = ""
     checks: bool = True
+    split: bool = False
+    remesh: bool = False
 
 
 def calibrate_argv(o: Options) -> list[str]:
@@ -101,6 +103,10 @@ def options_to_argv(o: Options) -> list[str]:
         argv += ["-o", o.output_dir.strip()]
     if not o.checks:
         argv.append("--no-checks")
+    if o.split:
+        argv.append("--split")
+    if o.remesh:
+        argv.append("--remesh")
     return argv
 
 
@@ -204,6 +210,30 @@ class EditHistory:
         return True
 
 
+def chart_points(areas, width: int, height: int, pad: int = 4) -> list[float]:
+    """Polyline coordinates (x0, y0, x1, y1, ...) of layer area against layer number."""
+    a = np.asarray(areas, float)
+    if len(a) == 0:
+        return []
+    n = len(a)
+    if n > width:  # one point per pixel column: the largest area in it (peaks matter)
+        edges = np.linspace(0, n, width + 1).astype(int)
+        a = np.maximum.reduceat(a, edges[:-1])
+        n = len(a)
+    top = max(float(a.max()), 1.0)
+    xs = pad + np.arange(n) * (width - 2 * pad) / max(n - 1, 1)
+    ys = height - pad - a / top * (height - 2 * pad)
+    return np.column_stack([xs, ys]).ravel().tolist()
+
+
+def jump_layers(areas, threshold: float) -> list[int]:
+    """Layers whose area grows by at least `threshold` over the layer below."""
+    a = np.asarray(areas, float)
+    if len(a) < 2:
+        return []
+    return (np.flatnonzero(np.diff(a) >= threshold) + 1).tolist()
+
+
 def run(models: list[str] | None = None) -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -273,7 +303,7 @@ def run(models: list[str] | None = None) -> int:
         "overrides": tk.StringVar(), "output_dir": tk.StringVar(value=str(Path.cwd())),
         "checks": tk.BooleanVar(value=True), "layer": tk.IntVar(value=0), "zoom": tk.BooleanVar(value=True),
         "orient": tk.BooleanVar(), "raft": tk.BooleanVar(value=True), "bracing": tk.BooleanVar(value=True),
-        "branching": tk.BooleanVar(),
+        "branching": tk.BooleanVar(), "split": tk.BooleanVar(), "remesh": tk.BooleanVar(),
         "xy_mm": tk.StringVar(), "elephant_foot_mm": tk.StringVar(), "z_bleed_mm": tk.StringVar(),
     }
 
@@ -290,6 +320,9 @@ def run(models: list[str] | None = None) -> int:
                                                      values=["1", "2", "4", "8"], state="readonly"))
     row(sbox, "Copies", lambda f: ttk.Spinbox(f, from_=1, to=50, textvariable=v["copies"]))
     ttk.Checkbutton(sbox, text="All models on one plate", variable=v["plate"]).pack(anchor="w")
+    ttk.Checkbutton(sbox, text="Split models that are too big (with pegs)", variable=v["split"]).pack(anchor="w")
+    ttk.Checkbutton(sbox, text="Rebuild broken meshes (slower, loses tiny details)",
+                    variable=v["remesh"]).pack(anchor="w")
     row(sbox, "Resin overrides", lambda f: ttk.Entry(f, textvariable=v["overrides"]))
     ttk.Label(sbox, text="e.g. exposure.normal_s=2.4", foreground="gray").pack(anchor="e")
 
@@ -332,6 +365,8 @@ def run(models: list[str] | None = None) -> int:
     slice_btn.pack(side="left")
     cal_btn = ttk.Button(act, text="Calibration prints")
     cal_btn.pack(side="left", padx=(4, 0))
+    howto_btn = ttk.Button(act, text="How did it go?")
+    howto_btn.pack(side="left", padx=(4, 0))
     progress = ttk.Progressbar(act, mode="determinate", maximum=1.0)
     progress.pack(side="left", fill="x", expand=True, padx=8)
 
@@ -361,6 +396,8 @@ def run(models: list[str] | None = None) -> int:
     slider.pack(side="left", fill="x", expand=True)
     layer_label = ttk.Label(bottom, text="", width=48)
     layer_label.pack(side="left", padx=8)
+    chart = tk.Canvas(right, height=int(56 * pt), background="#181818", highlightthickness=0)
+    chart.pack(fill="x", pady=(2, 0))
     lower = ttk.Frame(right)
     lower.pack(fill="x", pady=(6, 0))
     log = tk.Text(lower, height=9, wrap="word", font="TkFixedFont", width=60)
@@ -694,6 +731,7 @@ def run(models: list[str] | None = None) -> int:
         img = fit_image(lf.image(i), box_w, box_h, crop, mirror)
         show_array(img)
         layer_label.configure(text=lf.describe(i))
+        draw_chart()
         issue = state["issue_marker"]
         if issue is not None and printer is not None:  # circle the problem picked in the list
             from .issues import plate_to_pixel
@@ -707,9 +745,61 @@ def run(models: list[str] | None = None) -> int:
             rad = 22
             canvas.create_oval(x - rad, y - rad, x + rad, y + rad, outline="#ff3030", width=3)
 
+    def draw_chart(*_) -> None:
+        """Layer area against layer: problems in red, big jumps in orange, the shown layer in white."""
+        chart.delete("all")
+        areas = state.get("areas") or []
+        w, h = chart.winfo_width(), chart.winfo_height()
+        if not areas or w < 20:
+            chart.create_text(8, h // 2, anchor="w", fill="#808080",
+                              text="layer area: slice a model or open a .goo file")
+            return
+        n = len(areas)
+        x_of = lambda i: 4 + i * (w - 8) / max(n - 1, 1)  # noqa: E731
+        from .cli import LARGE_AREA_JUMP_MM2
+        for i in jump_layers(areas, LARGE_AREA_JUMP_MM2):
+            chart.create_line(x_of(i), 0, x_of(i), h, fill="#d08020", width=2)
+        for d in state["issues"]:
+            chart.create_line(x_of(d["layer"]), 0, x_of(d["layer"]), h, fill="#e03030")
+        pts = chart_points(areas, w, h)
+        if len(pts) >= 4:
+            chart.create_line(*pts, fill="#60a0ff")
+        if state["file"] is not None:
+            x = x_of(int(float(slider.get())))
+            chart.create_line(x, 0, x, h, fill="#ffffff")
+        chart.create_text(w - 6, 4, anchor="ne", fill="#a0a0a0",
+                          text=f"largest {max(areas):.0f} mm²")
+
+    def chart_click(e) -> None:
+        areas = state.get("areas") or []
+        if not areas or state["file"] is None:
+            return
+        n = min(len(areas), len(state["file"]))
+        i = round((e.x - 4) / max(chart.winfo_width() - 8, 1) * (n - 1))
+        state["mode"] = "layers"
+        slider.set(max(0, min(n - 1, i)))
+        show_layer()
+
+    chart.bind("<Button-1>", chart_click)
+    chart.bind("<B1-Motion>", chart_click)
+    chart.bind("<Configure>", draw_chart)
+
+    def load_areas(lf) -> None:
+        """Layer areas of an opened file (decoded on a thread; slicing gives them directly)."""
+        def work():
+            try:
+                px, py = load_printer(v["printer"].get()).pixel_size_mm
+                areas = [float(np.count_nonzero(lf.image(i))) * px * py for i in range(len(lf))]
+                events.put(("areas", (lf.path, areas)))
+            except Exception:  # no chart is no harm
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
     def show_results(result: dict) -> None:
         """Fill the problem list from a slice's report entry."""
         state["issues"] = result.get("issues", [])
+        state["areas"] = result.get("layer_areas_mm2", [])
+        state["areas_for"] = result.get("output")
         state["issue_supports"] = "supports" in result
         state["issue_marker"] = None
         problem_list.delete(0, "end")
@@ -792,6 +882,61 @@ def run(models: list[str] | None = None) -> int:
 
     resin_edit_btn.configure(command=edit_resin)
 
+    def how_did_it_go() -> None:
+        """Record a print's result in the print log (and log the open file if it isn't yet)."""
+        from . import printlog
+        entries = printlog.read()
+        open_file_path = str(state["file"].path.resolve()) if state["file"] is not None else None
+        choices = [(e, e.describe()) for e in reversed(entries[-15:])]
+        if open_file_path and not any(e.file == open_file_path for e in entries):
+            choices.insert(0, (None, f"{Path(open_file_path).name} (the open file; not logged yet)"))
+        if not choices:
+            messagebox.showinfo("goo slicer", "Nothing to record yet: open or slice a .goo file, or copy one "
+                                              "to the USB stick (it's logged then).")
+            return
+        win = tk.Toplevel(root)
+        win.title("How did the print go?")
+        win.transient(root)
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Print").grid(row=0, column=0, sticky="w")
+        pick = ttk.Combobox(frm, values=[c[1] for c in choices], state="readonly", width=70)
+        pick.current(0)
+        pick.grid(row=0, column=1, sticky="w")
+        result = tk.StringVar(value="good")
+        rf = ttk.Frame(frm)
+        rf.grid(row=1, column=1, sticky="w", pady=6)
+        ttk.Label(frm, text="Result").grid(row=1, column=0, sticky="w")
+        for r_ in printlog.RESULTS:
+            ttk.Radiobutton(rf, text=r_, value=r_, variable=result).pack(side="left", padx=(0, 10))
+        temp, note = tk.StringVar(), tk.StringVar()
+        ttk.Label(frm, text="Temperature (°C)").grid(row=2, column=0, sticky="w")
+        ttk.Entry(frm, textvariable=temp, width=8).grid(row=2, column=1, sticky="w")
+        ttk.Label(frm, text="Note").grid(row=3, column=0, sticky="w")
+        ttk.Entry(frm, textvariable=note, width=70).grid(row=3, column=1, sticky="w", pady=4)
+
+        def save() -> None:
+            try:
+                t = float(temp.get()) if temp.get().strip() else None
+                entry = choices[pick.current()][0]
+                if entry is None:
+                    entry = printlog.add(Path(open_file_path))
+                e = printlog.record(str(entry.id), result.get(), t, note.get().strip())
+            except Exception as err:  # bad number, unreadable file: say so, keep the dialog
+                messagebox.showerror("goo slicer", str(err), parent=win)
+                return
+            write_log(f"logged: {e.describe()}\n")
+            for line in printlog.summary(printlog.read()):
+                write_log(line + "\n")
+            win.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="Save", command=save).pack(side="right", padx=4)
+
+    howto_btn.configure(command=how_did_it_go)
+
     def open_file(path: Path) -> None:
         try:
             lf = LayerFile(path)
@@ -806,6 +951,11 @@ def run(models: list[str] | None = None) -> int:
         slider.set(0)
         uv_btn.configure(state="normal" if shutil.which("uvtools") else "disabled")
         show_layer()
+        if state.get("areas_for") != str(path):
+            state["areas"], state["issues"] = [], []
+            problem_list.delete(0, "end")
+            load_areas(lf)
+        draw_chart()
 
     def open_dialog() -> None:
         p = filedialog.askopenfilename(title="Open a .goo file", filetypes=[("GOO", "*.goo"), ("All", "*")])
@@ -856,7 +1006,8 @@ def run(models: list[str] | None = None) -> int:
             overrides=v["overrides"].get(), output_dir=v["output_dir"].get(), checks=v["checks"].get(),
             orient=v["orient"].get(), raft=v["raft"].get(), bracing=v["bracing"].get(),
             branching=v["branching"].get(), xy_mm=v["xy_mm"].get(),
-            elephant_foot_mm=v["elephant_foot_mm"].get(), z_bleed_mm=v["z_bleed_mm"].get())
+            elephant_foot_mm=v["elephant_foot_mm"].get(), z_bleed_mm=v["z_bleed_mm"].get(),
+            split=v["split"].get(), remesh=v["remesh"].get())
 
     def set_busy(busy: bool) -> None:
         state["busy"] = busy
@@ -900,6 +1051,11 @@ def run(models: list[str] | None = None) -> int:
                     progress["value"] = value
                 elif kind == "result":
                     show_results(value)
+                elif kind == "areas":
+                    path_, areas = value
+                    if state["file"] is not None and state["file"].path == path_:
+                        state["areas"], state["areas_for"] = areas, str(path_)
+                        draw_chart()
                 elif kind == "prepared":
                     state["job_name"], state["job"], state["edits"] = value
                     state["file"] = None

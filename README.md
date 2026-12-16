@@ -42,6 +42,11 @@ gooslicer slice part.stl --to-usb --eject          # copy the .goo to the USB st
 gooslicer usb                                      # list USB drives; `gooslicer usb a.goo --eject` copies
 gooslicer watch ~/prints --supports --to-usb       # slice every model saved into a folder
 gooslicer desktop                                  # add goo slicer to the app menu; open STL/3MF files with it
+gooslicer slice big.stl --split                    # too big: cut into pieces with pegs (STLs saved too)
+gooslicer slice bust.stl --hollow 2 --lattice      # a light lattice inside the hollow
+gooslicer slice scan.stl --remesh                  # rebuild a broken mesh as a closed one
+gooslicer log                                      # prints sent to the stick, results, which exposures worked
+gooslicer log result last good --temp 21           # record how the last print went
 gooslicer calibrate                                # test prints at 5 exposures + what to measure
 gooslicer calibrate --square 10.06 --base 44.2      # measurements -> [compensation] settings
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5
@@ -56,7 +61,10 @@ Every slice repairs the mesh and checks for islands, suction cups and resin trap
 (`--no-repair`, `--no-checks` to skip). Each kind of problem comes with a suggested fix, and
 `--preview DIR` saves a close-up of each in `DIR/issues/`. With `--supports`, islands the
 automatic supports missed get supports of their own and the model is sliced again
-(`--keep-islands` to only report them). The summary splits the resin between the model and
+(`--keep-islands` to only report them). Rafts get a label tab with the name, exposure and
+date (`--label TEXT`, `--no-label`); support tips narrow just under the model so they snap
+off cleanly (`--neck`). With `--orient`, flat bottoms that would land on the supports all at
+once are tilted when that doesn't create suction cups. The summary splits the resin between the model and
 the supports, and says how much of a bottle that is (`bottle_g` in the resin profile).
 
 In the window: drag to turn the 3D view, click to add or remove a support, shift-drag to

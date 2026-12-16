@@ -138,25 +138,49 @@ class Results:
     xy_mm: float | None = None
     elephant_foot_mm: float | None = None
     bleed_mm: float | None = None
+    shrink_xy_percent: float | None = None
+    shrink_z_percent: float | None = None
     notes: list[str] | None = None
 
 
 def compute(square_mm: tuple[float, float] | None = None, base_mm: float | None = None,
-            bar_mm: float | None = None, layer_height_mm: float = 0.05) -> Results:
+            bar_mm: float | None = None, layer_height_mm: float = 0.05,
+            base_top_mm: float | None = None, height_mm: float | None = None) -> Results:
     """Settings from caliper readings of a part printed WITHOUT compensation.
 
-    square_mm: the 10 mm square measured across X and Y.
-    base_mm:   the 44 mm base measured along X at its very bottom edge.
-    bar_mm:    the 1 mm bridge bar's thickness in the middle of the span.
+    square_mm:   the 10 mm square measured across X and Y.
+    base_mm:     the 44 mm base measured along X at its very bottom edge.
+    bar_mm:      the 1 mm bridge bar's thickness in the middle of the span.
+    base_top_mm: the 44 mm base measured along X near its top edge (above the
+                 elephant's foot). With the square, separates shrinkage (in
+                 proportion to size) from edge growth (the same at any size):
+                 square = 10 (1 - k) + 2 g, base = 44 (1 - k) + 2 g.
+    height_mm:   the square block's height above the plate (6 mm nominal).
     """
     r, notes = Results(), []
+    k = 0.0  # shrinkage, as a fraction
     if square_mm:
-        grow = (float(np.mean(square_mm)) - SQUARE) / 2  # how much each edge grew
+        sq = float(np.mean(square_mm))
+        if base_top_mm is not None:
+            k = 1 - (base_top_mm - sq) / (BASE[0] - SQUARE)
+            r.shrink_xy_percent = round(k * 100, 2)
+            notes.append(f"the resin shrinks {k * 100:.2f} % across: compensation.shrink_xy_percent = "
+                         f"{r.shrink_xy_percent}")
+        grow = (sq - SQUARE * (1 - k)) / 2  # how much each edge grew
         r.xy_mm = round(-grow, 3)
         notes.append(f"each edge grew {grow * 1000:+.0f} µm: compensation.xy_mm = {r.xy_mm}")
+    elif base_top_mm is not None:
+        notes.append("--base-top needs --square as well (two sizes tell shrinkage from edge growth)")
+    if height_mm is not None:
+        kz = 1 - height_mm / (TOP + FEATURE_H)
+        r.shrink_z_percent = round(kz * 100, 2)
+        notes.append(f"the part came out {kz * 100:.2f} % short: compensation.shrink_z_percent = "
+                     f"{r.shrink_z_percent} (rough: the first layers' squash counts too)")
     if base_mm is not None:
-        edge_growth = -(r.xy_mm or 0.0)
-        foot = (base_mm - BASE[0]) / 2 - edge_growth
+        if base_top_mm is not None:
+            foot = (base_mm - base_top_mm) / 2
+        else:
+            foot = (base_mm - BASE[0] * (1 - k)) / 2 + (r.xy_mm or 0.0)
         r.elephant_foot_mm = round(max(foot, 0.0), 3)
         notes.append(f"the bottom edge sticks out {foot * 1000:.0f} µm more than the rest: "
                      f"compensation.elephant_foot_mm = {r.elephant_foot_mm}")
@@ -188,11 +212,14 @@ Wash and cure them the way you normally do, then:
 2. On the print with the chosen exposure, measure with calipers:
    - the 10 mm square, across X and across Y (the big block on the left),
    - the base's length (44 mm nominal) at its very bottom edge,
-   - the bridge bar's thickness (1 mm nominal) in the middle of the span.
+   - the bridge bar's thickness (1 mm nominal) in the middle of the span,
+   - optional, for shrinkage: the base's length again near its TOP edge, and
+     the height of the 10 mm square's block above the plate (6 mm nominal).
 
 3. Turn the measurements into settings:
 
-     gooslicer calibrate --square 10.08,10.06 --base 44.31 --bar 1.18
+     gooslicer calibrate --square 10.08,10.06 --base 44.31 --bar 1.18 \
+                         --base-top 44.02 --height 5.98
 
    and put the lines it prints into the resin profile's [compensation] table.
 

@@ -107,3 +107,28 @@ def test_raised_sphere_gets_sloping_holes(printer):
     assert len(h.holes) == 2
     assert all(hole.end[2] < hole.start[2] - 1 for hole in h.holes)  # sloping down and out
     assert all(i.area_mm2 < 1 for i in _cavity_issues(issues)), [i.describe() for i in _cavity_issues(issues)]
+
+
+def test_lattice_inside_has_no_islands_and_drains(tmp_path):
+    import json
+
+    import numpy as np
+    import trimesh
+
+    from gooslicer.cli import main
+    from gooslicer.hollow import lattice_mask
+    # One cell: pillars at the corners, struts crossing the cell's edges at 45 degrees.
+    xs = ys = np.arange(0, 8, 0.05)
+    assert lattice_mask(xs, ys, 0.0, 8.0, 0.5)[0, 0]
+    m = lattice_mask(xs, ys, 2.0, 8.0, 0.5)
+    assert m[0, int(2 / 0.05)] and m[0, int(6 / 0.05)] and not m[0, int(4 / 0.05)]
+
+    trimesh.creation.box([24, 24, 20]).export(tmp_path / "block.stl")
+    rep = tmp_path / "r.json"
+    for extra in ([], ["--lattice", "6"]):
+        assert main(["slice", str(tmp_path / "block.stl"), "--hollow", "2", *extra, "--no-goo",
+                     "--report", str(rep)]) == 0
+        r = json.loads(rep.read_text())["models"][0]
+        assert not [i for i in r["issues"] if i["kind"] in ("island", "resin_trap")]
+    assert r["hollow"]["lattice_cell_mm"] == 6
+    assert main(["slice", str(tmp_path / "block.stl"), "--lattice", "--no-goo"]) == 1  # needs --hollow

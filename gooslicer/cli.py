@@ -76,6 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--move", type=lambda t: _floats(t, (2,), "--move"), default=(0.0, 0.0),
                    metavar="X,Y", help="model center relative to plate center, mm (default: centered)")
     s.add_argument("--hollow", type=float, metavar="MM", help="hollow the model, leaving walls this thick")
+    s.add_argument("--lattice", type=float, nargs="?", const=8.0, metavar="CELL_MM",
+                   help="with --hollow: a light lattice inside the cavity, holding the walls and roof "
+                        "(default cell 8 mm)")
+    s.add_argument("--lattice-strut", type=float, default=1.0, metavar="MM",
+                   help="lattice strut thickness (default 1.0)")
     s.add_argument("--drain-holes", type=_drain_holes, default="auto", metavar="auto|none|X,Y,Z;...",
                    help="drain holes when hollowing (default auto: two near the bottom of each cavity); "
                         "or points on the surface, in plate mm after placement")
@@ -94,12 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"where a support touches the model (default {SupportSettings.tip_diameter_mm:g})")
     s.add_argument("--support-diameter", type=float, default=SupportSettings.pillar_diameter_mm, metavar="MM",
                    help=f"pillar thickness (default {SupportSettings.pillar_diameter_mm:g})")
+    s.add_argument("--neck", type=float, default=0.75, metavar="RATIO",
+                   help="support tips narrow to this share of their width just under the model, "
+                        "so they snap off there (1 = no neck; default 0.75)")
     s.add_argument("--orient", action="store_true",
                    help="with --supports: turn the model to need fewer supports and smaller peel areas")
     s.add_argument("--no-raft", action="store_true", help="supports stand on the plate, without a raft")
     s.add_argument("--no-bracing", action="store_true", help="no diagonal braces between tall supports")
     s.add_argument("--branching", action="store_true",
                    help="nearby supports share a trunk (less resin, fewer marks on the plate)")
+    s.add_argument("--label", metavar="TEXT",
+                   help="text raised on a tab at the raft's edge (default: name, exposure and date)")
+    s.add_argument("--no-label", action="store_true", help="no label tab on the raft")
     s.add_argument("--keep-islands", action="store_true",
                    help="with --supports: only report islands the checks find, don't add supports under them")
     s.add_argument("--to-usb", action="store_true", help="copy each print file to the USB stick")
@@ -108,6 +119,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--support-edits", type=Path, metavar="FILE.json",
                    help="support points added/removed by hand (saved by the window)")
     s.add_argument("--no-repair", action="store_true", help="don't try to fix the mesh")
+    s.add_argument("--remesh", type=float, nargs="?", const=0.0, metavar="MM",
+                   help="rebuild a broken mesh as a closed one on a voxel grid (default 0.1 mm; "
+                        "loses smaller details)")
     s.add_argument("--no-checks", action="store_true",
                    help="skip the island / suction cup / resin trap checks (faster)")
     s.add_argument("--threads", type=int, default=default_workers(), metavar="N",
@@ -115,6 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--report", type=Path, metavar="FILE.json", help="write a JSON report of the results")
     s.add_argument("--strict", action="store_true",
                    help="exit with code 2 if any check finds a problem")
+    s.add_argument("--split", action="store_true",
+                   help="cut models that are too big into pieces that fit, with pegs to line them up "
+                        "(pieces are saved as STL files too)")
     s.add_argument("--plate", action="store_true",
                    help="put all the models on one plate, in one .goo file (arranged automatically)")
     s.add_argument("--copies", type=int, default=1, metavar="N", help="print N copies of each model")
@@ -158,10 +175,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="measured size of the 10 mm square (mm)")
     c.add_argument("--base", type=float, metavar="MM", help="measured length of the 44 mm base at its bottom edge")
     c.add_argument("--bar", type=float, metavar="MM", help="measured thickness of the 1 mm bridge bar")
+    c.add_argument("--base-top", type=float, metavar="MM",
+                   help="measured length of the 44 mm base near its top edge (with --square: shrinkage)")
+    c.add_argument("--height", type=float, metavar="MM",
+                   help="measured height of the square's block above the plate (6 mm nominal)")
     u = sub.add_parser("usb", help="list USB drives, or copy print files to one")
     u.add_argument("files", nargs="*", type=Path, metavar="FILE.goo")
     u.add_argument("--usb-drive", metavar="MOUNT|LABEL", help="which drive, if several are plugged in")
     u.add_argument("--eject", action="store_true", help="eject the drive afterwards")
+    lg = sub.add_parser("log", help="the print log: what was printed and how it came out",
+                        description="Without a command: list the log and sum up which exposures worked. "
+                        "Files copied to the USB stick are logged automatically.")
+    lsub = lg.add_subparsers(dest="log_command")
+    la = lsub.add_parser("add", help="log a print file by hand")
+    la.add_argument("file", type=Path, metavar="FILE.goo")
+    lr = lsub.add_parser("result", help="record how a print went")
+    for p_ in (la, lr):
+        p_.add_argument("--temp", type=float, metavar="°C", help="resin / room temperature")
+        p_.add_argument("--note", default="", help="what you saw")
+    la.add_argument("--result", choices=("good", "partial", "failed"))
+    lr.add_argument("which", metavar="ID|last", help="the print's number from the log, or 'last'")
+    lr.add_argument("result", choices=("good", "partial", "failed"))
     d = sub.add_parser("desktop", help="add goo slicer to the app menu and open model files with it")
     d.add_argument("--remove", action="store_true", help="take the launcher and icon out again")
     d.add_argument("--no-defaults", action="store_true",
@@ -244,7 +278,8 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     resin_use = resin_breakdown(volume_ml, job, resin)
     warnings = []
     if not model_only.is_watertight:
-        warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview")
+        warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview "
+                        "(--remesh rebuilds it closed)")
     if empty_layers:
         warnings.append(f"{empty_layers} empty layer(s)")
     peel = area_analysis(areas, resin.bottom_layers + resin.transition_layers)
@@ -263,7 +298,9 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         "resin": resin_use,
         "print_time_s": round(seconds),
         "layer_area": peel,
+        "layer_areas_mm2": [round(float(a), 1) for a in areas],
         "compensation": {"xy_mm": resin.xy_offset_mm, "elephant_foot_mm": resin.elephant_foot_mm,
+                         "shrink_xy_percent": resin.shrink_xy_percent, "shrink_z_percent": resin.shrink_z_percent,
                          "z_bleed_mm": resin.z_bleed_mm, "z_bleed_layers": bleed},
         "checked": not args.no_checks,
         "issues": [{k: (_round(v) if isinstance(v, float) else v) for k, v in i.to_dict().items()} for i in issues],
@@ -287,6 +324,9 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     if peel["largest_mm2"]:
         print(f"  layer area  largest {peel['largest_mm2']:.0f} mm² (layer {peel['largest_layer']}), "
               f"biggest increase +{peel['largest_increase_mm2']:.0f} mm² (layer {peel['largest_increase_layer']})")
+    if resin.shrink_xy_percent or resin.shrink_z_percent:
+        print(f"  shrinkage   scaled up for {resin.shrink_xy_percent:g} % across, "
+              f"{resin.shrink_z_percent:g} % in height")
     if compensating or bleed:
         print(f"  compensated XY {resin.xy_offset_mm:+.3f} mm, elephant foot {resin.elephant_foot_mm:.3f} mm, "
               f"light bleed {resin.z_bleed_mm:.3f} mm ({bleed} layer{'s' if bleed != 1 else ''})")
@@ -300,7 +340,8 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         if supports.braces:
             details.append(f"{supports.braces} braces")
         if supports.rafts:
-            details.append(f"{supports.rafts} raft{'s' if supports.rafts > 1 else ''}")
+            details.append(f"{supports.rafts} raft{'s' if supports.rafts > 1 else ''}"
+                           + (f", labelled \"{sset.label}\"" if supports.labelled else ""))
         if details:
             print(f"              {', '.join(details)}")
         if island_rounds:
@@ -308,8 +349,10 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
                   f"({island_rounds[0][0]} island{'s' if island_rounds[0][0] != 1 else ''}), then sliced again")
     if args.hollow:
         if hollowing:
+            lattice = (f", lattice inside ({hollowing.lattice_cell_mm:g} mm cells, "
+                       f"{hollowing.lattice_strut_mm:g} mm struts)" if hollowing.lattice_cell_mm else "")
             print(f"  hollowed    {hollowing.cavities} cavit{'y' if hollowing.cavities == 1 else 'ies'}, "
-                  f"{hollowing.cavity_volume_mm3 / 1000:.2f} ml of resin saved, {args.hollow} mm walls")
+                  f"{hollowing.cavity_volume_mm3 / 1000:.2f} ml cavity, {args.hollow} mm walls{lattice}")
             for hole in hollowing.holes:
                 print(f"  drain hole  {hole.describe()}")
             if not hollowing.holes:
@@ -325,6 +368,10 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
                   f"height {a['height_mm']:.1f} -> {b['height_mm']:.1f} mm")
         else:
             print(f"  oriented    {who}kept as it is (no orientation was clearly better)")
+        if o.get("note"):
+            print(f"              {o['note']}")
+    for label, text in result.get("remesh", {}).items():
+        print(f"  remeshed    {(Path(label).name + ': ') if len(result['remesh']) > 1 else ''}{text}")
     repairs = result.get("repair", {})
     for label, r in ([(None, repairs)] if "summary" in repairs else list(repairs.items())):
         if r["summary"] != "nothing to fix":
@@ -429,6 +476,64 @@ def plan_jobs(args: argparse.Namespace) -> list[tuple[str, list[Path]]]:
     return [(m.stem, [m] * args.copies) for m in args.models]
 
 
+def split_jobs(jobs, args: argparse.Namespace, printer) -> list:
+    """--split: models too big for the printer become their pieces (saved as STL
+    files), sliced on one plate if they fit together, else one print file each."""
+    import copy
+
+    from .arrange import arrange
+    from .mesh import load_mesh, repair, transform
+    from .split import needs_split, split
+
+    folder = args.output if args.output and args.output.suffix.lower() != ".goo" else Path.cwd()
+    z_reserved = args.lift + 1.0 if args.supports else 0.0
+    out = []
+    for stem, models, job_args in jobs:
+        if len(set(models)) != 1:  # a plate of several models: split each by itself first
+            out.append((stem, models, job_args))
+            continue
+        path = models[0]
+        try:
+            mesh = load_mesh(path)
+            if not args.no_repair:
+                mesh, _ = repair(mesh)
+            mesh = transform(mesh, args.scale, args.rotate)
+            if not needs_split(mesh, printer, z_reserved):
+                out.append((stem, models, job_args))
+                continue
+            res = split(mesh, printer, z_reserved)
+        except MeshError as e:
+            print(f"error: {e}", file=sys.stderr)
+            out.append((stem, models, job_args))  # sliced as it is: it fails with the size message
+            continue
+        parts_dir = folder / f"{stem}_parts"
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        files = []
+        for i, piece in enumerate(res.pieces, 1):
+            f = parts_dir / f"{stem}_part{i}.stl"
+            piece.export(f)
+            files.append(f)
+        print(f"{path}: split into {len(files)} pieces in {parts_dir}"
+              + (" (turned 90° to need fewer)" if res.turned else ""))
+        for c in res.cuts:
+            print(f"  {c.describe()}")
+        # The pieces are saved already scaled and turned.
+        piece_args = copy.copy(job_args)
+        piece_args.scale, piece_args.rotate = (1.0, 1.0, 1.0), (0.0, 0.0, 0.0)
+        copies = models.count(path)
+        try:
+            if args.orient:
+                raise MeshError("oriented one by one")  # turning changes the footprints: slice each alone
+            arrange([p for p in res.pieces for _ in range(copies)], [f.name for f in files for _ in range(copies)],
+                    printer, args.spacing)
+            out.append((f"{stem}_parts", [f for f in files for _ in range(copies)], piece_args))
+            print(f"  all pieces fit on one plate: {stem}_parts.goo")
+        except MeshError:
+            out += [(f.stem, [f] * copies, piece_args) for f in files]
+            print(f"  one print file per piece ({', '.join(f.stem + '.goo' for f in files)})")
+    return out
+
+
 def cmd_slice(args: argparse.Namespace) -> int:
     printer = load_printer(args.printer)
     resin = load_resin(args.resin, args.set)
@@ -444,10 +549,12 @@ def cmd_slice(args: argparse.Namespace) -> int:
     if (args.plate or args.copies > 1) and args.move != (0.0, 0.0):
         raise ProfileError("--move can't be used with --plate or --copies (models are arranged automatically)")
 
-    jobs = plan_jobs(args)
+    jobs = [(stem, models, args) for stem, models in plan_jobs(args)]
+    if args.split:
+        jobs = split_jobs(jobs, args, printer)
 
     results = []
-    for stem, models in jobs:
+    for stem, models, args in jobs:
         preview_dir = args.preview
         if preview_dir and len(jobs) > 1:
             preview_dir = preview_dir / stem
@@ -492,8 +599,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     from . import calibrate as cal
 
     resin = load_resin(args.resin, args.set)
-    if args.square or args.base is not None or args.bar is not None:
-        r = cal.compute(args.square, args.base, args.bar, resin.layer_height_mm)
+    if args.square or any(v is not None for v in (args.base, args.bar, args.base_top, args.height)):
+        r = cal.compute(args.square, args.base, args.bar, resin.layer_height_mm, args.base_top, args.height)
         for note in r.notes:
             print(note)
         lines = []
@@ -503,6 +610,10 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
             lines.append(f"elephant_foot_mm = {r.elephant_foot_mm}")
         if r.bleed_mm is not None:
             lines.append(f"z_bleed_mm = {max(r.bleed_mm, 0.0)}")
+        if r.shrink_xy_percent is not None:
+            lines.append(f"shrink_xy_percent = {r.shrink_xy_percent}")
+        if r.shrink_z_percent is not None:
+            lines.append(f"shrink_z_percent = {r.shrink_z_percent}")
         if lines:
             print("\nAdd to the resin profile:\n\n[compensation]\n" + "\n".join(lines))
         return 0
@@ -518,12 +629,41 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 "--aa", str(args.anti_alias), *[a for kv in args.set for a in ("--set", kv)],
                 "--set", f"exposure.normal_s={e}",
                 "--set", "compensation.xy_mm=0", "--set", "compensation.elephant_foot_mm=0",
-                "--set", "compensation.z_bleed_mm=0"]
+                "--set", "compensation.z_bleed_mm=0", "--set", "compensation.shrink_xy_percent=0",
+                "--set", "compensation.shrink_z_percent=0"]
         code = max(code, cmd_slice(build_parser().parse_args(argv)))
     (out / "README.txt").write_text(cal.INSTRUCTIONS)
     print(f"\n{len(exposures)} calibration prints in {out}/ ({', '.join(f'{e:.1f} s' for e in exposures)}).")
     print(f"What to do with them: {out / 'README.txt'}")
     return code
+
+
+def cmd_log(args: argparse.Namespace) -> int:
+    from . import printlog
+    try:
+        if args.log_command == "add":
+            e = printlog.add(args.file, result=args.result, temperature_c=args.temp, note=args.note)
+            print(e.describe())
+            return 0
+        if args.log_command == "result":
+            e = printlog.record(args.which, args.result, args.temp, args.note)
+            print(e.describe())
+            return 0
+    except (ValueError, OSError, goo.GooError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    entries = printlog.read()
+    if not entries:
+        print(f"no prints logged yet ({printlog.log_path()}); files copied with 'gooslicer usb' "
+              "or --to-usb are logged")
+        return 0
+    for e in entries[-30:]:
+        print(e.describe())
+    lines = printlog.summary(entries)
+    if lines:
+        print()
+        print("\n".join(lines))
+    return 0
 
 
 def send_to_usb(files: list[Path], where: str | None, eject_after: bool) -> int:
@@ -534,6 +674,12 @@ def send_to_usb(files: list[Path], where: str | None, eject_after: bool) -> int:
         for f in files:
             dest = usb.copy_to(f, drive)
             print(f"copied      {f.name} -> {dest}")
+            try:
+                from . import printlog
+                e = printlog.add(f)
+                print(f"logged      print #{e.id}; afterwards: gooslicer log result {e.id} good|partial|failed")
+            except Exception as err:  # the log is a convenience: never fail the copy over it
+                print(f"warning     not logged ({err})", file=sys.stderr)
         if eject_after:
             usb.eject(drive)
             print(f"ejected     {drive.label or drive.device}: you can pull it out")
@@ -665,6 +811,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_usb(args)
         if args.command == "calibrate":
             return cmd_calibrate(args)
+        if args.command == "log":
+            return cmd_log(args)
         if args.command == "desktop":
             from .desktop import install, remove
             for line in (remove() if args.remove else install(not args.no_defaults)):

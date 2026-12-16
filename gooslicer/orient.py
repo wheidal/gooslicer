@@ -19,6 +19,11 @@ candidate. Then the 12 best candidates and the current orientation are sliced
 coarsely (0.3 mm) and checked for suction cups and resin traps: the choice is
 the best score among those with the least cupped volume (within 2 mm^3). The current orientation is kept unless the best is at least 10%
 better, so a model its designer already oriented isn't turned for nothing.
+
+Flat areas facing down: if the choice has a big jump in cross-section from one
+0.5 mm step to the next (a flat bottom landing on the supports all at once,
+which peels hard), a tilted candidate without such a jump is taken instead, as
+long as it scores at most twice as badly and has no more cupped volume.
 """
 
 from __future__ import annotations
@@ -34,6 +39,10 @@ from .hollow import _voxelize
 
 WEIGHTS = (1.0, 0.5, 0.25)  # overhang, peel, height
 KEEP_MARGIN = 0.9
+# Cross-section growth (mm^2) from one 0.5 mm step to the next that counts as a
+# flat area landing at once (the slice summary warns at 600 mm^2 per layer).
+JUMP_MM2 = 600.0
+JUMP_SCORE_LIMIT = 2.0
 
 
 @dataclass(eq=False)
@@ -42,12 +51,14 @@ class Candidate:
     overhang_mm2: float
     peel_mm2: float
     height_mm: float
+    jump_mm2: float = 0.0  # largest growth in cross-section from one step to the next
     score: float = 0.0
     cups_mm3: float | None = None  # suction cups + resin traps (coarse check), if checked
 
     def to_dict(self) -> dict:
         return {"down": [round(float(v), 4) for v in self.down], "overhang_mm2": round(self.overhang_mm2, 1),
                 "peel_mm2": round(self.peel_mm2, 1), "height_mm": round(self.height_mm, 2),
+                "jump_mm2": round(self.jump_mm2, 1),
                 "score": round(self.score, 3),
                 "cups_mm3": None if self.cups_mm3 is None else round(self.cups_mm3, 1)}
 
@@ -58,9 +69,11 @@ class Orientation:
     best: Candidate
     current: Candidate
     changed: bool
+    note: str = ""
 
     def summary(self) -> dict:
-        return {"changed": self.changed, "chosen": self.best.to_dict(), "original": self.current.to_dict()}
+        return {"changed": self.changed, "chosen": self.best.to_dict(), "original": self.current.to_dict(),
+                "note": self.note}
 
 
 def _directions(mesh: trimesh.Trimesh, count: int = 400) -> np.ndarray:
@@ -109,7 +122,9 @@ def evaluate(mesh: trimesh.Trimesh, printer: Printer, directions: np.ndarray,
             hj = h[:, j]
             counts = np.bincount(((hj - hj.min()) / bin_mm).astype(np.int64))
             peel = counts.max() * pitch**3 / bin_mm if len(counts) else 0.0
-            out.append(Candidate(d[j], float(overhang[j]), float(peel), float(hj.max() - hj.min() + pitch)))
+            jump = np.diff(np.r_[0, counts]).max() * pitch**3 / bin_mm if len(counts) else 0.0
+            out.append(Candidate(d[j], float(overhang[j]), float(peel), float(hj.max() - hj.min() + pitch),
+                                 float(jump)))
     best = [min(getattr(c, k) for c in out) for k in ("overhang_mm2", "peel_mm2", "height_mm")]
     for c in out:
         c.score = sum(w * (v + 1.0) / (b + 1.0) for w, v, b in
@@ -144,6 +159,10 @@ def auto_orient(mesh: trimesh.Trimesh, printer: Printer, overhang_deg: float = 4
     cands = evaluate(mesh, printer, _directions(mesh), overhang_deg)
     current = cands[0]
     shortlist = sorted(cands[1:], key=lambda c: c.score)[:12] + [current]
+    # Also the best few without a big jump in cross-section (tilted flat bottoms).
+    smooth = sorted((c for c in cands[1:] if c.jump_mm2 < JUMP_MM2 and c not in shortlist),
+                    key=lambda c: c.score)[:4]
+    shortlist += smooth
     for c in shortlist:
         c.cups_mm3 = cupped_volume(mesh, c.down)
     least = min(c.cups_mm3 for c in shortlist)
@@ -151,5 +170,15 @@ def auto_orient(mesh: trimesh.Trimesh, printer: Printer, overhang_deg: float = 4
     best = min(ok, key=lambda c: c.score)
     if any(c is current for c in ok) and best.score > current.score * KEEP_MARGIN:
         best = current
+    if best.jump_mm2 >= JUMP_MM2:
+        gentle = [c for c in ok if c.jump_mm2 < JUMP_MM2 and c.score <= best.score * JUMP_SCORE_LIMIT]
+        note = ""
+        if gentle:
+            best = min(gentle, key=lambda c: c.score)
+            note = "tilted so its flat underside doesn't land on the supports all at once"
+        elif any(c.jump_mm2 < JUMP_MM2 for c in shortlist):
+            note = "a tilt would avoid the big flat layer, but would make suction cups or resin traps"
+    else:
+        note = ""
     rot = trimesh.geometry.align_vectors(best.down, [0, 0, -1.0])
-    return Orientation(rot, best, current, best is not current)
+    return Orientation(rot, best, current, best is not current, note)

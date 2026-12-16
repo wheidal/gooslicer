@@ -77,5 +77,18 @@ cured lump can puncture the film or damage the screen.
 
 ## Keeping notes
 
-For each print, write down: the file, resin, exposure, temperature, and the
-result. The slice report (`--report`) records the settings for you.
+Files copied with `gooslicer usb` (or `--to-usb`) are logged with their settings. After
+each print, record how it went, with the temperature:
+
+    gooslicer log result last good --temp 21 --note "pins down to 0.4 mm"
+
+(or **How did it go?** in the window). `gooslicer log` lists the prints and sums up which
+exposures worked for each resin. Supported prints carry a label on the raft (name,
+exposure, date), so you can still tell them apart afterwards.
+
+## Shrinkage (later, with calipers)
+
+Resin shrinks a little as it cures. Measure the calibration part's base near its top edge
+as well, and the square block's height, and add `--base-top` and `--height` to
+`gooslicer calibrate`: it works out `shrink_xy_percent` and `shrink_z_percent`, and models
+are then scaled up to make up for it.

@@ -329,6 +329,30 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
   - orientation tried to allocate terabytes for models in the wrong units;
   - error messages named the file twice.
 
+### Bigger models, cleaner supports, records (2026-12-16)
+
+- **Split (`--split`, `split.py`):**
+  - A model too big for the build volume is cut with flat planes into the fewest pieces that fit (turned 90° first if that's enough). The margins are 2 mm, plus the lift with supports.
+  - Each cut gets pegs on one side and holes on the other, with 0.15 mm clearance: two 3 mm pegs where the cut face has room, 2 mm pegs or none on thin faces. The spots come from a distance transform of the cut face.
+  - Cutting uses manifold3d, so the mesh must be closed.
+  - The pieces are saved as STL files next to the output. They're sliced on one plate if they fit together, otherwise one file each.
+- **Flat bottoms (`orient.py`):** candidates now record the largest growth in cross-section from one 0.5 mm step to the next. If the choice has a jump of 600 mm² or more, a candidate without one is taken instead, if it scores at most 2× worse and has no more cupped volume. Otherwise the summary says why not: for the Rook, every tilt makes 8-280 mm³ of cups.
+- **Raft label:** a tab on the raft's front edge (the back if it's near the plate's edge) with raised stencil text: name, exposure and date by default.
+  - Letters are drawn with OpenCV's font into a 0.1 mm bitmap, then merged into boxes.
+  - The enclosed holes of letters like O and A are slit open: as raised text they would be suction cups.
+- **Support necks:** the contact tip narrows to 75% (`--neck`) 0.3 mm below the model's surface, then widens into the model, so it breaks under the surface.
+- **Print log (`printlog.py`):** `~/.local/share/gooslicer/prints.jsonl`.
+  - USB copies are logged with their settings, read from the file's header.
+  - `gooslicer log result ID|last good|partial|failed [--temp] [--note]` records how a print went; the window has a "How did it go?" button.
+  - `gooslicer log` sums up per resin: exposures that worked, partly worked or failed, and the median of those that worked as a suggestion.
+- **Layer graph (window):** layer area against layer under the slider. Problems show as red lines, area jumps of 600 mm² or more in orange, the shown layer in white; click to jump. Areas come with the slice result, or are decoded on a thread for an opened file.
+- **Remesh (`--remesh [MM]`):** fills with the nonzero rule on a voxel grid (0.1 mm, or coarser to stay under 60 M voxels), applies a Gaussian of 0.6 voxels, then marching cubes (PyMCubes). The result is closed; details smaller than about one voxel are lost.
+- **Lattice (`--lattice [CELL]`, with `--hollow`):**
+  - Pillars on a grid, with 45° struts in the X-Z and Y-Z planes through them. Each layer rests on the one below and the open space stays connected.
+  - Drain holes don't cut the lattice: a cut strut would hang over the hole. The grid is offset by half a cell from the auto holes' axes.
+  - The checks now ignore cavities under 0.25 mm² at their largest. Before, slivers where the lattice meets the stepped inner wall were reported as cups.
+- **Shrinkage:** `compensation.shrink_xy_percent` and `shrink_z_percent` scale models up. `calibrate --base-top` (with `--square`) separates shrinkage from edge growth: square = 10 (1-k) + 2g, base = 44 (1-k) + 2g. `--height` gives the Z shrinkage, roughly.
+
 ## 9. Phases
 
 1. **Core:** STL load, transform/place, slice, rasterize, PNG preview. Checked with tests. ✅ *Done 2026-12-15: 21 tests; a 115k-triangle, 1,060-layer model slices in about 11 s using about 240 MB.*
