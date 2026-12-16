@@ -2,11 +2,13 @@
 
 [![tests](https://github.com/wheidal/gooslicer/actions/workflows/tests.yml/badge.svg)](https://github.com/wheidal/gooslicer/actions/workflows/tests.yml)
 
-A command-line slicer for MSLA resin printers, starting with the Elegoo Mars 5 Ultra.
-See [SPEC.md](SPEC.md) for the design and roadmap.
+A slicer for MSLA resin printers, starting with the Elegoo Mars 5 Ultra: a command
+line and a window. See [SPEC.md](SPEC.md) for the design and roadmap, and
+[docs/FIRST_PRINT.md](docs/FIRST_PRINT.md) before your first print.
 
-**Status:** phases 1–4 done (slicing, `.goo` output, checks, hollowing); nothing has
-been printed yet. Until the first test prints, open every file in UVtools before printing it.
+**Status:** slicing, `.goo` output, checks, hollowing, supports, orientation,
+calibration and compensation are done; nothing has been printed yet. Until the first
+test prints, open every file in UVtools before printing it.
 
 ## Install
 
@@ -27,7 +29,7 @@ uv venv && uv pip install -e . pytest
 ## Usage
 
 ```sh
-gooslicer slice model.stl                         # writes model.goo here
+gooslicer slice model.stl                         # writes model.goo here (STL, 3MF, OBJ, PLY, OFF)
 gooslicer slice model.stl -o out/ --rotate 0,0,30 --preview out/prev --preview-layers every:250
 gooslicer slice parts/*.stl -o out/ --report out/report.json   # batch: one .goo per model
 gooslicer slice rook.stl --copies 4                # four on one plate
@@ -35,7 +37,10 @@ gooslicer slice a.stl b.stl c.stl --plate -o plate.goo   # several models on one
 gooslicer slice bust.stl --hollow 2                # 2 mm walls, two automatic drain holes
 gooslicer slice part.stl --supports                # lift 5 mm and add supports
 gooslicer slice part.stl --supports --orient --branching   # choose the orientation, share trunks
-gooslicer gui part.stl                             # the window: settings, slicing, layer viewer
+gooslicer gui part.stl                             # the window: 3D preview, support editing, slicing, layers
+gooslicer slice part.stl --to-usb --eject          # copy the .goo to the USB stick, then eject it
+gooslicer usb                                      # list USB drives; `gooslicer usb a.goo --eject` copies
+gooslicer watch ~/prints --supports --to-usb       # slice every model saved into a folder
 gooslicer calibrate                                # test prints at 5 exposures + what to measure
 gooslicer calibrate --square 10.06 --base 44.2      # measurements -> [compensation] settings
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5

@@ -1,0 +1,243 @@
+"""One print job: preparing the models (load, repair, turn, arrange, lift,
+hollow, support) and slicing them into layers, a print file and checks.
+
+The command line and the window both use these; they only differ in how they
+show the results.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import trimesh
+from PIL import Image
+
+from .arrange import arrange
+from .checks import Checker, Issue, analyze
+from .compensate import bleed_layers, compensate, z_compensate
+from .estimate import layer_settings, print_time_s
+from .export import encode_layer, header_fields, layer_definition
+from .formats import goo
+from .hollow import Hollowing, hollow, inside_hole
+from .mesh import MeshError, load_mesh, place, repair, transform
+from .orient import auto_orient
+from .pipeline import in_order
+from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
+from .render import render_thumbnail
+from .slice import Slicer
+from .supports import SupportResult, SupportSettings, generate as generate_supports, lift as lift_model
+
+# Settings that decide where the model ends up; support edits are only valid
+# for the same values.
+FRAME_KEYS = ("printer", "scale", "rotate", "move", "orient", "support_angle", "lift", "copies",
+              "plate", "spacing", "no_repair")
+
+
+def frame_of(models: list[Path], args: argparse.Namespace) -> dict:
+    frame = {k: getattr(args, k, None) for k in FRAME_KEYS}
+    frame = {k: list(v) if isinstance(v, tuple) else v for k, v in frame.items()}
+    frame["models"] = [str(Path(m).resolve()) for m in models]
+    return frame
+
+
+@dataclass
+class SupportEdits:
+    """Support points added or removed by hand, in the prepared model's coordinates."""
+    added: list[list[float]] = field(default_factory=list)
+    removed: list[list[float]] = field(default_factory=list)
+    frame: dict = field(default_factory=dict)
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps({"added": self.added, "removed": self.removed, "frame": self.frame},
+                                   indent=1) + "\n")
+
+    @classmethod
+    def load(cls, path: Path) -> "SupportEdits":
+        try:
+            d = json.loads(Path(path).read_text())
+            return cls([list(map(float, p)) for p in d.get("added", [])],
+                       [list(map(float, p)) for p in d.get("removed", [])], d.get("frame", {}))
+        except (OSError, ValueError, TypeError) as e:
+            raise MeshError(f"{path}: can't read support edits ({e})") from e
+
+
+@dataclass
+class Prepared:
+    mesh: trimesh.Trimesh  # the model(s), placed (and lifted, with supports)
+    layer_height: float
+    supports: SupportResult | None = None
+    support_settings: SupportSettings | None = None
+    hollowing: Hollowing | None = None
+    result: dict = field(default_factory=dict)  # report entries so far
+
+    def combined(self) -> trimesh.Trimesh:
+        if self.supports and self.supports.mesh is not None:
+            return trimesh.util.concatenate([self.mesh, self.supports.mesh])
+        return self.mesh
+
+
+def support_settings(args: argparse.Namespace) -> SupportSettings:
+    s = SupportSettings(overhang_deg=args.support_angle, spacing_mm=args.support_spacing,
+                        lift_mm=args.lift, tip_diameter_mm=args.tip_diameter,
+                        pillar_diameter_mm=args.support_diameter, raft=not args.no_raft,
+                        bracing=not args.no_bracing, branching=args.branching)
+    s.check()
+    return s
+
+
+def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
+            edits: SupportEdits | None = None, result: dict | None = None) -> Prepared:
+    """Everything before slicing. `result` collects report entries."""
+    result = {} if result is None else result
+    prepared: dict[Path, trimesh.Trimesh] = {}
+    for path in dict.fromkeys(models):  # each file once, even with --copies
+        mesh = load_mesh(path)
+        if not args.no_repair:
+            mesh, rep = repair(mesh)
+            result.setdefault("repair", {})[str(path)] = {**rep.__dict__, "summary": rep.summary()}
+        mesh = transform(mesh, args.scale, args.rotate)
+        if args.orient:
+            o = auto_orient(mesh, printer, args.support_angle)
+            mesh = mesh.copy()
+            mesh.apply_transform(o.rotation)
+            result.setdefault("orientation", {})[str(path)] = o.summary()
+        prepared[path] = mesh
+    if len(models) == 1:
+        mesh = place(prepared[models[0]], printer, args.move)
+        if "repair" in result:
+            result["repair"] = result["repair"][str(models[0])]
+    else:
+        parts, placements = arrange([prepared[m] for m in models], [m.name for m in models],
+                                    printer, args.spacing)
+        mesh = place(trimesh.util.concatenate(parts), printer)
+        result["placements"] = [pl.to_dict() for pl in placements]
+    lh = args.layer_height or resin.layer_height_mm
+    lo_lh, hi_lh = printer.layer_height_range_mm
+    if not lo_lh <= lh <= hi_lh:
+        raise MeshError(f"layer height {lh} mm is outside the printer's range {lo_lh}-{hi_lh} mm")
+
+    supports = sset = None
+    if args.supports:
+        sset = support_settings(args)
+        mesh = lift_model(mesh, sset)
+        if mesh.bounds[1][2] > printer.build_volume_mm[2]:
+            raise MeshError(f"with a {args.lift} mm lift the model is {mesh.bounds[1][2]:.1f} mm tall; "
+                            f"the printer can do {printer.build_volume_mm[2]} mm")
+
+    hollowing = None
+    if args.hollow:
+        # On a lifted model, holes slope at most 35 degrees so they don't open up
+        # the bottom, where the supports hold the model.
+        hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel,
+                           max_slope_deg=35.0 if sset else 65.0)
+        result["hollow"] = hollowing.summary() if hollowing else None
+
+    if sset:
+        avoid = inside_hole(hollowing.holes, sset.tip_diameter_mm) if hollowing and hollowing.holes else None
+        supports = generate_supports(mesh, sset, avoid,
+                                     added=edits.added if edits else (), removed=edits.removed if edits else ())
+        result["supports"] = {**supports.summary(), "settings": sset.__dict__}
+
+    return Prepared(mesh, lh, supports, sset, hollowing, result)
+
+
+@dataclass
+class Sliced:
+    layers: int
+    volume_mm3: float
+    print_time_s: float
+    areas: list[float]
+    empty_layers: int
+    issues: list[Issue]
+    output: Path | None
+
+
+def _no_progress(done: int, total: int) -> None:
+    pass
+
+
+def slice_prepared(job: Prepared, args: argparse.Namespace, printer, resin, out_path: Path | None,
+                   preview_dir: Path | None, progress=_no_progress) -> Sliced:
+    """Slice a prepared job: write the print file, previews and checks."""
+    mesh, lh, hollowing = job.combined(), job.layer_height, job.hollowing
+    slicer = Slicer(mesh, printer, lh, antialias=args.anti_alias)
+    n = slicer.num_layers
+    full_png = set(parse_layer_spec(args.preview_layers, n)) if preview_dir and args.preview_layers else set()
+    sheet = sheet_idx = None
+    if preview_dir:
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        (x0, y0, _), (x1, y1, _) = mesh.bounds
+        sheet = ContactSheet(printer, (x0, y0, x1, y1))
+        sheet_idx = set(contact_sheet_indices(n))
+    checker = None if args.no_checks else Checker(printer)
+
+    writer = None if args.no_goo or out_path is None else goo.GooWriter(out_path)
+    lit = 0.0
+    empty_layers = 0
+    areas: list[float] = []  # exposed area of each layer, mm^2
+    px, py = printer.pixel_size_mm
+    compensating = resin.xy_offset_mm != 0 or resin.elephant_foot_mm != 0
+    bleed = bleed_layers(resin, lh)
+
+    @functools.lru_cache(maxsize=4 * max(1, args.threads) + bleed + 8)
+    def geometry(i: int):
+        """Layer i of the model, hollowed (shared by neighbouring layers' work)."""
+        layer = slicer.layer(i)
+        return hollowing.apply(layer, printer) if hollowing else layer
+
+    def work(i: int):
+        """Everything for one layer (runs on a thread)."""
+        layer = shape = geometry(i)
+        if bleed:
+            below = [geometry(j) if j >= 0 else None for j in range(i - 1, i - bleed - 1, -1)]
+            layer = z_compensate(layer, below, geometry(i + 1) if i + 1 < n else None)
+        if compensating:
+            layer = compensate(layer, resin, printer)
+        data = encode_layer(layer, printer) if writer else None
+        # Checks look at the shape before compensation: compensation adjusts the
+        # exposure so the print comes out as that shape.
+        analysis = analyze(shape.mask) if checker else None
+        return layer, shape, data, analysis
+
+    with writer if writer else _NullContext():
+        for layer, shape, data, analysis in in_order(n, work, max(1, args.threads)):
+            lit += layer.lit_pixels
+            areas.append(layer.lit_pixels * px * py)
+            empty_layers += layer.pixel_count == 0
+            if writer:
+                z_top = (layer.index + 1) * lh
+                settings = layer_settings(layer.index, resin, areas[-1])
+                writer.add_encoded_layer(layer_definition(z_top, settings), data)
+            if checker:
+                checker.add(shape, analysis)
+            if sheet is not None and layer.index in sheet_idx:
+                sheet.add(layer)
+            if layer.index in full_png:
+                save_layer_png(layer, printer, preview_dir / f"layer_{layer.index:05d}.png")
+            if layer.index % 25 == 0 or layer.index == n - 1:
+                progress(layer.index + 1, n)
+
+        volume_mm3 = lit * px * py * lh
+        seconds = print_time_s(n, resin, printer, areas)
+        if writer:
+            fields = header_fields(printer, resin, lh, n, seconds, volume_mm3, args.anti_alias)
+            big = render_thumbnail(mesh, goo.BIG_PREVIEW)
+            small = np.asarray(Image.fromarray(big).resize(goo.SMALL_PREVIEW, Image.Resampling.LANCZOS))
+            writer.finish(fields, small, big)
+    issues: list[Issue] = checker.finish() if checker else []
+    if sheet is not None:
+        sheet.save(preview_dir / "contact_sheet.png")
+    return Sliced(n, volume_mm3, seconds, areas, empty_layers, issues, writer.path if writer else None)
+
+
+class _NullContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return None

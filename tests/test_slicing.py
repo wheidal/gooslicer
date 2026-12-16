@@ -1,4 +1,3 @@
-import math
 
 import numpy as np
 import pytest
@@ -125,3 +124,43 @@ def test_sliver_on_top_adds_no_layer(printer):
     s = Slicer(place(trimesh.creation.box([5, 5, 50.0003]), printer), printer, LH)
     assert s.num_layers == 1000
     assert s.layer(999).mask.all()
+
+
+@pytest.mark.parametrize("ext", ["stl", "3mf", "obj", "ply"])
+def test_model_formats(tmp_path, ext):
+    from gooslicer.mesh import load_mesh
+    a = trimesh.creation.box([10, 10, 10])
+    b = trimesh.creation.box([4, 4, 4])
+    b.apply_translation([20, 0, 0])
+    path = tmp_path / f"two.{ext}"
+    trimesh.Scene([a, b]).export(path) if ext != "stl" else trimesh.util.concatenate([a, b]).export(path)
+    m = load_mesh(path)
+    assert m.volume == pytest.approx(1000 + 64, rel=1e-6)
+    assert m.bounds[1][0] == pytest.approx(22)
+
+
+def test_3mf_in_centimetres(tmp_path):
+    import re
+    import zipfile
+    from gooslicer.mesh import load_mesh
+    mm = tmp_path / "mm.3mf"
+    trimesh.Scene([trimesh.creation.box([1, 2, 3])]).export(mm)
+    cm = tmp_path / "cm.3mf"
+    with zipfile.ZipFile(mm) as src, zipfile.ZipFile(cm, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename.endswith(".model"):
+                text = data.decode()
+                text = re.sub(r'unit="[a-z]+"', 'unit="centimeter"', text) if "unit=" in text else \
+                    text.replace("<model ", '<model unit="centimeter" ', 1)
+                data = text.encode()
+            dst.writestr(item, data)
+    assert load_mesh(cm).extents == pytest.approx([10, 20, 30])
+
+
+def test_unknown_format(tmp_path):
+    from gooslicer.mesh import MeshError, load_mesh
+    p = tmp_path / "x.step"
+    p.write_text("nope")
+    with pytest.raises(MeshError, match="supported: STL, 3MF"):
+        load_mesh(p)

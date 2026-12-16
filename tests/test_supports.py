@@ -150,3 +150,39 @@ def test_load_sizing_thickens_busy_supports(printer):
     s2 = SupportSettings(spacing_mm=3, load_sizing=False)
     flat = generate(lift(place(trimesh.creation.box([12, 12, 3]), printer), s2), s2)
     assert big.mesh.volume >= flat.mesh.volume
+
+
+def test_hand_edits(printer):
+    s = SupportSettings()
+    model = lift(place(trimesh.creation.box([12, 12, 3]), printer), s)
+    auto = generate(model, s)
+    victim = auto.contacts[0]
+    fewer = generate(model, s, removed=[victim])
+    assert fewer.on_plate < auto.on_plate
+    assert all(np.linalg.norm(np.array(c) - victim) > 1.0 for c in fewer.contacts)
+    extra_point = [5.9, 5.9, model.bounds[0][2]]  # a corner of the underside
+    more = generate(model, s, added=[extra_point])
+    assert more.on_plate == auto.on_plate + 1
+
+
+def test_edits_file_and_frame_check(tmp_path, printer):
+    import json
+    from gooslicer.cli import main
+    stl = tmp_path / "b.stl"
+    trimesh.creation.box([10, 10, 2]).export(stl)
+    rep = tmp_path / "r.json"
+    assert main(["slice", str(stl), "--supports", "--no-goo", "--no-checks", "--report", str(rep)]) == 0
+    auto = json.loads(rep.read_text())["models"][0]["supports"]["on_plate"]
+    from gooslicer.cli import build_parser
+    from gooslicer.job import SupportEdits, frame_of
+    args = build_parser().parse_args(["slice", str(stl), "--supports"])
+    model = lift(place(trimesh.creation.box([10, 10, 2]), printer), SupportSettings())
+    victim = generate(model, SupportSettings()).contacts[0]
+    edits = SupportEdits(removed=[list(victim)], frame=frame_of([stl], args))
+    edits.save(tmp_path / "e.json")
+    assert main(["slice", str(stl), "--supports", "--no-goo", "--no-checks", "--report", str(rep),
+                 "--support-edits", str(tmp_path / "e.json")]) == 0
+    assert json.loads(rep.read_text())["models"][0]["supports"]["on_plate"] < auto
+    # Other settings than the edits were made with: refused.
+    assert main(["slice", str(stl), "--supports", "--lift", "7", "--no-goo", "--no-checks",
+                 "--support-edits", str(tmp_path / "e.json")]) == 1

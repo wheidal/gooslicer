@@ -13,6 +13,7 @@ dependencies = [
     "networkx",
     "opencv-python-headless",
     "manifold3d",
+    "lxml",
 ]
 
 [project.scripts]

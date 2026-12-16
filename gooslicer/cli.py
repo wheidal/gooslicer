@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import functools
 import hashlib
 import json
 import sys
@@ -12,24 +11,19 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-import trimesh
 
 from . import __version__
+from .checks import Issue
+from .compensate import bleed_layers
 from .config import ProfileError, list_profiles, load_printer, load_resin
-from .estimate import format_duration, layer_settings, print_time_s
-from .export import encode_layer, header_fields, layer_definition
+from .estimate import format_duration
 from .formats import goo
-from .arrange import arrange
-from .checks import Checker, Issue, analyze
-from .compensate import bleed_layers, compensate, z_compensate
-from .hollow import HollowError, hollow, inside_hole
-from .mesh import MeshError, load_mesh, place, repair, transform
-from .orient import auto_orient
-from .pipeline import default_workers, in_order
-from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
-from .render import render_thumbnail
-from .slice import Slicer
-from .supports import SupportSettings, generate as generate_supports, lift as lift_model
+from .hollow import HollowError
+from .job import SupportEdits, frame_of, prepare, slice_prepared
+from .mesh import MeshError
+from .pipeline import default_workers
+from .preview import parse_layer_spec
+from .supports import SupportSettings
 
 DEFAULT_PRINTER = "mars5ultra"
 DEFAULT_RESIN = "elegoo-standard-grey-0.05"
@@ -64,8 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"gooslicer {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    s = sub.add_parser("slice", help="slice STL files into .goo print files")
-    s.add_argument("models", nargs="+", type=Path, metavar="MODEL.stl")
+    # Options shared by `slice` and `watch`.
+    s = argparse.ArgumentParser(add_help=False)
     s.add_argument("-o", "--output", type=Path, metavar="OUT",
                    help="output .goo file, or a folder (default: MODEL.goo in the current folder)")
     s.add_argument("--no-goo", action="store_true", help="don't write a .goo file (previews only)")
@@ -106,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-bracing", action="store_true", help="no diagonal braces between tall supports")
     s.add_argument("--branching", action="store_true",
                    help="nearby supports share a trunk (less resin, fewer marks on the plate)")
+    s.add_argument("--to-usb", action="store_true", help="copy each print file to the USB stick")
+    s.add_argument("--usb-drive", metavar="MOUNT|LABEL", help="which USB drive, if several are plugged in")
+    s.add_argument("--eject", action="store_true", help="with --to-usb: eject the stick afterwards")
+    s.add_argument("--support-edits", type=Path, metavar="FILE.json",
+                   help="support points added/removed by hand (saved by the window)")
     s.add_argument("--no-repair", action="store_true", help="don't try to fix the mesh")
     s.add_argument("--no-checks", action="store_true",
                    help="skip the island / suction cup / resin trap checks (faster)")
@@ -124,6 +123,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--preview-layers", default="", metavar="SPEC",
                    help="full-size PNGs of these layers: e.g. 0,10,100-120 or every:50 or all")
 
+    sl = sub.add_parser("slice", parents=[s], help="slice model files (STL, 3MF, OBJ, ...) into .goo print files")
+    sl.add_argument("models", nargs="+", type=Path, metavar="MODEL")
+    w = sub.add_parser("watch", parents=[s],
+                       help="slice every model saved into a folder, as it arrives",
+                       description="Watches FOLDER and slices each model file saved there (and any "
+                       "already there without an up-to-date print file). Print files go to FOLDER/sliced "
+                       "unless -o names another folder. Stop with Ctrl+C.")
+    w.add_argument("folder", type=Path)
+    w.add_argument("--interval", type=float, default=2.0, metavar="S", help="seconds between checks (default 2)")
+    w.add_argument("--once", action="store_true", help="slice what's there now, then stop")
     i = sub.add_parser("info", help="show what's in a .goo file")
     i.add_argument("file", type=Path, metavar="FILE.goo")
     i.add_argument("--check", action="store_true", help="decode every layer and verify checksums")
@@ -147,6 +156,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="measured size of the 10 mm square (mm)")
     c.add_argument("--base", type=float, metavar="MM", help="measured length of the 44 mm base at its bottom edge")
     c.add_argument("--bar", type=float, metavar="MM", help="measured thickness of the 1 mm bridge bar")
+    u = sub.add_parser("usb", help="list USB drives, or copy print files to one")
+    u.add_argument("files", nargs="*", type=Path, metavar="FILE.goo")
+    u.add_argument("--usb-drive", metavar="MOUNT|LABEL", help="which drive, if several are plugged in")
+    u.add_argument("--eject", action="store_true", help="eject the drive afterwards")
     g = sub.add_parser("gui", help="open the goo slicer window")
     g.add_argument("models", nargs="*", type=Path, metavar="MODEL.stl")
     return p
@@ -185,128 +198,27 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     Prints a summary; returns the job's report entry."""
     t0 = time.perf_counter()
     result: dict = {"model": name} if len(models) == 1 else {"plate": name, "models": [str(m) for m in models]}
-    prepared: dict[Path, trimesh.Trimesh] = {}
-    for path in dict.fromkeys(models):  # each file once, even with --copies
-        mesh = load_mesh(path)
-        if not args.no_repair:
-            mesh, rep = repair(mesh)
-            result.setdefault("repair", {})[str(path)] = {**rep.__dict__, "summary": rep.summary()}
-        mesh = transform(mesh, args.scale, args.rotate)
-        if args.orient:
-            o = auto_orient(mesh, printer, args.support_angle)
-            mesh = mesh.copy()
-            mesh.apply_transform(o.rotation)
-            result.setdefault("orientation", {})[str(path)] = o.summary()
-        prepared[path] = mesh
-    if len(models) == 1:
-        mesh = place(prepared[models[0]], printer, args.move)
-        if "repair" in result:
-            result["repair"] = result["repair"][str(models[0])]
-    else:
-        parts, placements = arrange([prepared[m] for m in models], [m.name for m in models],
-                                    printer, args.spacing)
-        mesh = place(trimesh.util.concatenate(parts), printer)
-        result["placements"] = [pl.to_dict() for pl in placements]
-    lh = args.layer_height or resin.layer_height_mm
-    lo_lh, hi_lh = printer.layer_height_range_mm
-    if not lo_lh <= lh <= hi_lh:
-        raise MeshError(f"layer height {lh} mm is outside the printer's range {lo_lh}-{hi_lh} mm")
-
-    supports = sset = None
-    if args.supports:
-        sset = SupportSettings(overhang_deg=args.support_angle, spacing_mm=args.support_spacing,
-                               lift_mm=args.lift, tip_diameter_mm=args.tip_diameter,
-                               pillar_diameter_mm=args.support_diameter, raft=not args.no_raft,
-                               bracing=not args.no_bracing, branching=args.branching)
-        sset.check()
-        mesh = lift_model(mesh, sset)
-        if mesh.bounds[1][2] > printer.build_volume_mm[2]:
-            raise MeshError(f"with a {args.lift} mm lift the model is {mesh.bounds[1][2]:.1f} mm tall; "
-                            f"the printer can do {printer.build_volume_mm[2]} mm")
-
-    hollowing = None
-    if args.hollow:
-        # On a lifted model, holes slope at most 35 degrees so they don't open up
-        # the bottom, where the supports hold the model.
-        hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel,
-                           max_slope_deg=35.0 if sset else 65.0)
-        result["hollow"] = hollowing.summary() if hollowing else None
-
-    if sset:
-        avoid = inside_hole(hollowing.holes, sset.tip_diameter_mm) if hollowing and hollowing.holes else None
-        supports = generate_supports(mesh, sset, avoid)
-        result["supports"] = {**supports.summary(), "settings": sset.__dict__}
-
-    model_only = mesh
-    if supports and supports.mesh is not None:
-        mesh = trimesh.util.concatenate([mesh, supports.mesh])
-    slicer = Slicer(mesh, printer, lh, antialias=args.anti_alias)
-    n = slicer.num_layers
-    full_png = set(parse_layer_spec(args.preview_layers, n)) if preview_dir and args.preview_layers else set()
-    sheet = sheet_idx = None
-    if preview_dir:
-        preview_dir.mkdir(parents=True, exist_ok=True)
-        (x0, y0, _), (x1, y1, _) = mesh.bounds
-        sheet = ContactSheet(printer, (x0, y0, x1, y1))
-        sheet_idx = set(contact_sheet_indices(n))
-    checker = None if args.no_checks else Checker(printer)
-
-    writer = None if args.no_goo or out_path is None else goo.GooWriter(out_path)
-    lit = 0.0
-    empty_layers = 0
-    areas: list[float] = []  # exposed area of each layer, mm^2
-    px, py = printer.pixel_size_mm
-    compensating = resin.xy_offset_mm != 0 or resin.elephant_foot_mm != 0
+    edits = SupportEdits.load(args.support_edits) if getattr(args, "support_edits", None) else None
+    if edits and edits.frame:
+        frame = frame_of(models, args)
+        if edits.frame.get("models") != frame["models"]:
+            edits = None  # made for another of the print files in this run
+        elif edits.frame != frame:
+            raise MeshError(f"{args.support_edits}: the support edits were made with other settings "
+                            "(scale, rotation, orientation, lift or plate layout changed)")
+    job = prepare(models, args, printer, resin, edits, result)
+    mesh, model_only, lh = job.combined(), job.mesh, job.layer_height
+    supports, sset, hollowing = job.supports, job.support_settings, job.hollowing
+    progress = getattr(args, "on_progress", None) or _progress
+    done = slice_prepared(job, args, printer, resin, out_path, preview_dir, progress)
+    if sys.stderr.isatty():
+        print(file=sys.stderr)
+    n, volume_mm3, seconds, areas = done.layers, done.volume_mm3, done.print_time_s, done.areas
+    empty_layers, issues = done.empty_layers, done.issues
     bleed = bleed_layers(resin, lh)
-
-    @functools.lru_cache(maxsize=4 * max(1, args.threads) + bleed + 8)
-    def geometry(i: int):
-        """Layer i of the model, hollowed (shared by neighbouring layers' work)."""
-        layer = slicer.layer(i)
-        return hollowing.apply(layer, printer) if hollowing else layer
-
-    def work(i: int):
-        """Everything for one layer (runs on a thread)."""
-        layer = shape = geometry(i)
-        if bleed:
-            below = [geometry(j) if j >= 0 else None for j in range(i - 1, i - bleed - 1, -1)]
-            layer = z_compensate(layer, below, geometry(i + 1) if i + 1 < n else None)
-        if compensating:
-            layer = compensate(layer, resin, printer)
-        data = encode_layer(layer, printer) if writer else None
-        # Checks look at the shape before compensation: compensation adjusts the
-        # exposure so the print comes out as that shape.
-        analysis = analyze(shape.mask) if checker else None
-        return layer, shape, data, analysis
-
-    with writer if writer else _NullContext():
-        for layer, shape, data, analysis in in_order(n, work, max(1, args.threads)):
-            lit += layer.lit_pixels
-            areas.append(layer.lit_pixels * px * py)
-            empty_layers += layer.pixel_count == 0
-            if writer:
-                z_top = (layer.index + 1) * lh
-                settings = layer_settings(layer.index, resin, areas[-1])
-                writer.add_encoded_layer(layer_definition(z_top, settings), data)
-            if checker:
-                checker.add(shape, analysis)
-            if sheet is not None and layer.index in sheet_idx:
-                sheet.add(layer)
-            if layer.index in full_png:
-                save_layer_png(layer, printer, preview_dir / f"layer_{layer.index:05d}.png")
-            if layer.index % 25 == 0 or layer.index == n - 1:
-                (getattr(args, "on_progress", None) or _progress)(layer.index + 1, n)
-        if sys.stderr.isatty():
-            print(file=sys.stderr)
-
-        volume_mm3 = lit * px * py * lh
-        seconds = print_time_s(n, resin, printer, areas)
-        if writer:
-            fields = header_fields(printer, resin, lh, n, seconds, volume_mm3, args.anti_alias)
-            big = render_thumbnail(mesh, goo.BIG_PREVIEW)
-            small = np.asarray(Image.fromarray(big).resize(goo.SMALL_PREVIEW, Image.Resampling.LANCZOS))
-            writer.finish(fields, small, big)
-    issues: list[Issue] = checker.finish() if checker else []
+    compensating = resin.xy_offset_mm != 0 or resin.elephant_foot_mm != 0
+    sheet = preview_dir is not None
+    writer_path = done.output
 
     size = mesh.bounds[1] - mesh.bounds[0]
     volume_ml = volume_mm3 / 1000
@@ -317,7 +229,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         warnings.append(f"{empty_layers} empty layer(s)")
     peel = area_analysis(areas, resin.bottom_layers + resin.transition_layers)
     result.update({
-        "output": str(writer.path) if writer else None,
+        "output": str(writer_path) if writer_path else None,
         "size_mm": [_round(v) for v in size],
         "layers": n,
         "layer_height_mm": lh,
@@ -329,7 +241,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         "layer_area": peel,
         "compensation": {"xy_mm": resin.xy_offset_mm, "elephant_foot_mm": resin.elephant_foot_mm,
                          "z_bleed_mm": resin.z_bleed_mm, "z_bleed_layers": bleed},
-        "checked": checker is not None,
+        "checked": not args.no_checks,
         "issues": [{k: (_round(v) if isinstance(v, float) else v) for k, v in i.to_dict().items()} for i in issues],
         "warnings": warnings,
     })
@@ -389,11 +301,10 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     for w in warnings:
         print(f"  warning     {w}")
     _print_issues(issues)
-    if sheet is not None:
-        sheet.save(preview_dir / "contact_sheet.png")
+    if sheet:
         print(f"  preview     {preview_dir}")
-    if writer:
-        print(f"  wrote       {writer.path}")
+    if writer_path:
+        print(f"  wrote       {writer_path}")
     print(f"  took        {time.perf_counter() - t0:.1f} s")
     return result
 
@@ -430,12 +341,12 @@ def _print_issues(issues: list[Issue], limit: int = 5) -> None:
             print(f"                ... and {len(found) - limit} more (see --report)")
 
 
-class _NullContext:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return None
+def plan_jobs(args: argparse.Namespace) -> list[tuple[str, list[Path]]]:
+    """(name, models) of each print file: one per model, or one plate for all."""
+    if args.plate:
+        stem = args.models[0].stem if len(set(args.models)) == 1 else f"{args.models[0].stem}_plate"
+        return [(stem, [m for m in args.models for _ in range(args.copies)])]
+    return [(m.stem, [m] * args.copies) for m in args.models]
 
 
 def cmd_slice(args: argparse.Namespace) -> int:
@@ -453,11 +364,7 @@ def cmd_slice(args: argparse.Namespace) -> int:
     if (args.plate or args.copies > 1) and args.move != (0.0, 0.0):
         raise ProfileError("--move can't be used with --plate or --copies (models are arranged automatically)")
 
-    if args.plate:
-        stem = args.models[0].stem if len(set(args.models)) == 1 else f"{args.models[0].stem}_plate"
-        jobs = [(stem, [m for m in args.models for _ in range(args.copies)])]
-    else:
-        jobs = [(m.stem, [m] * args.copies) for m in args.models]
+    jobs = plan_jobs(args)
 
     results = []
     for stem, models in jobs:
@@ -487,6 +394,10 @@ def cmd_slice(args: argparse.Namespace) -> int:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n")
 
+    if args.to_usb:
+        written = [Path(r["output"]) for r in results if r.get("output")]
+        if written and send_to_usb(written, args.usb_drive, args.eject):
+            return 1
     if any("error" in r for r in results):
         return 1
     if args.strict and any(r.get("issues") for r in results):
@@ -530,6 +441,92 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     print(f"\n{len(exposures)} calibration prints in {out}/ ({', '.join(f'{e:.1f} s' for e in exposures)}).")
     print(f"What to do with them: {out / 'README.txt'}")
     return code
+
+
+def send_to_usb(files: list[Path], where: str | None, eject_after: bool) -> int:
+    from . import usb
+
+    try:
+        drive = usb.choose_drive(where)
+        for f in files:
+            dest = usb.copy_to(f, drive)
+            print(f"copied      {f.name} -> {dest}")
+        if eject_after:
+            usb.eject(drive)
+            print(f"ejected     {drive.label or drive.device}: you can pull it out")
+    except usb.UsbError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_usb(args: argparse.Namespace) -> int:
+    from . import usb
+
+    if not args.files:
+        try:
+            drives = usb.find_drives()
+        except usb.UsbError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        for d in drives:
+            print(d.describe())
+        if not drives:
+            print("no USB drives found")
+        return 0
+    missing = [f for f in args.files if not f.is_file()]
+    if missing:
+        print(f"error: not found: {', '.join(map(str, missing))}", file=sys.stderr)
+        return 1
+    return send_to_usb(args.files, args.usb_drive, args.eject)
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    from .mesh import FORMATS
+
+    folder = args.folder
+    if not folder.is_dir():
+        raise ProfileError(f"{folder}: not a folder")
+    if args.output is not None and args.output.suffix.lower() == ".goo":
+        raise ProfileError("-o must be a folder when watching")
+    out = args.output or folder / "sliced"
+    out.mkdir(parents=True, exist_ok=True)
+    load_resin(args.resin, args.set)  # stop now on a bad profile, not on the first file
+    load_printer(args.printer)
+    print(f"watching {folder} -> {out} (Ctrl+C to stop)")
+
+    def signature(p: Path):
+        st = p.stat()
+        return st.st_mtime_ns, st.st_size
+
+    done: dict[Path, tuple] = {}
+    seen: dict[Path, tuple] = {}
+    code = 0
+    first = True
+    while True:
+        models = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in FORMATS)
+        for m in models:
+            try:
+                sig = signature(m)
+            except OSError:
+                continue  # removed meanwhile
+            target = out / f"{m.stem}.goo"
+            if first and target.exists() and target.stat().st_mtime_ns >= sig[0]:
+                done[m] = sig  # sliced earlier and unchanged
+            if done.get(m) == sig:
+                continue
+            # Slice once the file has stopped changing (not while it's still being saved).
+            if not (first and args.once) and seen.get(m) != sig:
+                seen[m] = sig
+                continue
+            job = argparse.Namespace(**vars(args))
+            job.models, job.output, job.preview, job.report = [m], out, None, None
+            code = max(code, cmd_slice(job))
+            done[m] = sig
+        first = False
+        if args.once:
+            return code
+        time.sleep(args.interval)
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -579,6 +576,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_profiles()
         if args.command == "info":
             return cmd_info(args)
+        if args.command == "watch":
+            return cmd_watch(args)
+        if args.command == "usb":
+            return cmd_usb(args)
         if args.command == "calibrate":
             return cmd_calibrate(args)
         if args.command == "gui":

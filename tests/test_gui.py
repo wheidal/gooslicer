@@ -1,6 +1,5 @@
 """The parts of the window that don't need a display."""
 
-import numpy as np
 import pytest
 import trimesh
 

@@ -18,7 +18,7 @@ it connects to the empty space around the model in some layer, above or below.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import cv2
 import numpy as np
@@ -106,6 +106,9 @@ class Analysis:
     solid_center: np.ndarray  # (row, col) centroid per solid label, in mask coordinates
     cavities: np.ndarray  # labels of enclosed empty regions 1..count, 0 = none
     cavity_count: int
+    cavity_box: tuple[int, int, int, int] | None = None  # r0, c0, r1, c1 around all cavity pixels
+    cavity_area: np.ndarray | None = None  # pixels per cavity label
+    cavity_center: np.ndarray | None = None  # (row, col) per cavity label, in mask coordinates
 
 
 def analyze(mask: np.ndarray) -> Analysis:
@@ -124,7 +127,17 @@ def analyze(mask: np.ndarray) -> Analysis:
     cav = labels.copy()
     cav[labels == open_label] = 0
     cav[labels > open_label] -= 1  # enclosed regions 1..n-1, open region 0
-    return Analysis(solid, n_solid, areas, centers, cav, max(n - 1, 0))
+    count = max(n - 1, 0)
+    box = area = center = None
+    if count:
+        rows, cols = np.nonzero(cav)
+        lab = cav[rows, cols]
+        box = (int(rows.min()), int(cols.min()), int(rows.max()) + 1, int(cols.max()) + 1)
+        area = np.bincount(lab, minlength=count + 1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            center = np.stack([np.bincount(lab, rows, count + 1), np.bincount(lab, cols, count + 1)], axis=1) \
+                / area[:, None]
+    return Analysis(solid, n_solid, areas, centers, cav, count, box, area, center)
 
 
 @dataclass
@@ -136,6 +149,9 @@ class _Snapshot:
     count: int
     row0: int
     col0: int
+    cavity_box: tuple[int, int, int, int] | None = None  # in LCD coordinates
+    cavity_area: np.ndarray | None = None
+    cavity_center: np.ndarray | None = None  # in LCD coordinates
 
 
 @dataclass
@@ -170,7 +186,13 @@ class Checker:
         base = self.next_id - 1
         self.uf.add(range(self.next_id, self.next_id + a.cavity_count))
         self.next_id += a.cavity_count
-        cur = _Snapshot(mask, a.cavities, base, a.cavity_count, layer.row0, layer.col0)
+        box = None
+        if a.cavity_box is not None:
+            r0, c0, r1, c1 = a.cavity_box
+            box = (layer.row0 + r0, layer.col0 + c0, layer.row0 + r1, layer.col0 + c1)
+        center = None if a.cavity_center is None else a.cavity_center + [layer.row0, layer.col0]
+        cur = _Snapshot(mask, a.cavities, base, a.cavity_count, layer.row0, layer.col0,
+                        box, a.cavity_area, center)
         if layer.index > 0:
             self._find_islands(layer, self.prev, a)
         self._link(layer.index, cur, self.prev)
@@ -217,7 +239,10 @@ class Checker:
 
     def _link(self, index: int, cur: _Snapshot, prev: _Snapshot | None) -> None:
         if prev is not None and (cur.count or prev.count):
-            r0, c0, r1, c1 = _union_box(cur, prev)
+            # Only the area around the cavities matters: everything else is solid or open in both.
+            boxes = [b for b in (cur.cavity_box, prev.cavity_box) if b is not None]
+            r0, c0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            r1, c1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
             h, w = r1 - r0, c1 - c0
             cc = _window(cur, r0, c0, h, w, cavities=True)
             pc = _window(prev, r0, c0, h, w, cavities=True)
@@ -243,19 +268,10 @@ class Checker:
         sealed = [k for k in range(1, cur.count + 1) if not self.uf.is_vented(cur.base + k)]
         if not sealed:
             return
-        flat = cur.cavities.ravel()
-        counts = np.bincount(flat, minlength=cur.count + 1)
-        rows, cols = np.divmod(np.arange(flat.size), cur.cavities.shape[1])
-        rsum = np.bincount(flat, weights=rows, minlength=cur.count + 1)
-        csum = np.bincount(flat, weights=cols, minlength=cur.count + 1)
         for k in sealed:
-            rec = _Record(index, int(counts[k]), cur.row0 + rsum[k] / counts[k], cur.col0 + csum[k] / counts[k])
+            rec = _Record(index, int(cur.cavity_area[k]), float(cur.cavity_center[k, 0]),
+                          float(cur.cavity_center[k, 1]))
             self.sealed.setdefault(cur.base + k, []).append(rec)
-
-
-def _union_box(a: _Snapshot, b: _Snapshot | None) -> tuple[int, int, int, int]:
-    boxes = [(s.row0, s.col0, s.row0 + s.solid.shape[0], s.col0 + s.solid.shape[1]) for s in (a, b) if s is not None]
-    return (min(x[0] for x in boxes), min(x[1] for x in boxes), max(x[2] for x in boxes), max(x[3] for x in boxes))
 
 
 def _window(snap, row0: int, col0: int, h: int, w: int, cavities: bool = False) -> np.ndarray:

@@ -155,9 +155,13 @@ def run(models: list[str] | None = None) -> int:
     from tkinter import filedialog, messagebox, ttk
     from PIL import Image, ImageTk
 
-    from .cli import build_parser, cmd_calibrate, cmd_slice
-    from .mesh import load_mesh
-    from .render import render_thumbnail
+    from .cli import build_parser, cmd_calibrate, cmd_slice, plan_jobs
+    from .config import load_resin
+    from .hollow import inside_hole
+    from .job import SupportEdits, frame_of, prepare
+    from .mesh import FORMATS, load_mesh
+    from .render import BASE_COLOR, SUPPORT_COLOR, render
+    from .supports import generate as generate_supports
 
     root = tk.Tk()
     root.title("goo slicer")
@@ -170,7 +174,12 @@ def run(models: list[str] | None = None) -> int:
 
     opts = Options(models=[str(Path(m).resolve()) for m in (models or [])])
     events: queue.Queue = queue.Queue()
-    state: dict = {"file": None, "photo": None, "crop": None, "busy": False, "outputs": []}
+    state: dict = {"file": None, "photo": None, "crop": None, "busy": False, "outputs": [],
+                   # 3D view
+                   "mode": "model", "parts": [], "frame": None, "yaw": 35.0, "pitch": 25.0, "zoom": 1.0,
+                   "view": None, "offset": (0, 0), "drag": None, "pending": False,
+                   # prepared job and hand edits of its supports
+                   "job": None, "job_name": "", "edits": SupportEdits()}
 
     printers = list(list_profiles("printers")) or [DEFAULT_PRINTER]
     resins = list(list_profiles("resins")) or [DEFAULT_RESIN]
@@ -267,10 +276,14 @@ def run(models: list[str] | None = None) -> int:
     progress.pack(side="left", fill="x", expand=True, padx=8)
 
 
+    title = ttk.Label(right, text="", font="TkHeadingFont")
+    title.pack(fill="x")
     top = ttk.Frame(right)
-    top.pack(fill="x")
-    title = ttk.Label(top, text="", font="TkHeadingFont")
-    title.pack(side="left")
+    top.pack(fill="x", pady=(4, 0))
+    view3d_btn = ttk.Button(top, text="3D preview")
+    view3d_btn.pack(side="right", padx=(4, 0))
+    clear_btn = ttk.Button(top, text="Clear support edits", state="disabled")
+    clear_btn.pack(side="right", padx=(4, 0))
     uv_btn = ttk.Button(top, text="Open in UVtools", state="disabled")
     uv_btn.pack(side="right")
     open_btn = ttk.Button(top, text="Open .goo...")
@@ -302,22 +315,206 @@ def run(models: list[str] | None = None) -> int:
         canvas.delete("all")
         canvas.create_image(cw // 2, ch // 2, image=state["photo"])
 
+    # ---- 3D view: drag to turn, wheel to zoom, click to edit supports ----
+    def set_parts(parts) -> None:
+        state["parts"] = parts
+        allb = np.vstack([m.bounds for m, _ in parts])
+        lo, hi = allb.min(axis=0), allb.max(axis=0)
+        state["frame"] = ((lo + hi) / 2, float(np.linalg.norm(hi - lo)) / 2)
+
+    def show_3d(fast: bool = False) -> None:
+        if not state["parts"]:
+            return
+        cw, ch = max(canvas.winfo_width(), 200), max(canvas.winfo_height(), 200)
+        center, radius = state["frame"]
+        view = render(state["parts"], (cw, ch), state["yaw"], state["pitch"], ss=1 if fast else 2,
+                      frame=(center, radius / state["zoom"]), background=(32, 32, 32))
+        state["view"] = view
+        show_array(view.image)
+        state["offset"] = (0, 0)
+        if state["mode"] == "3d":
+            for pt in state["edits"].added:
+                x, y = view.project(pt)
+                canvas.create_oval(x - 5, y - 5, x + 5, y + 5, outline="#40e040", width=2)
+            for pt in state["edits"].removed:
+                x, y = view.project(pt)
+                canvas.create_line(x - 5, y - 5, x + 5, y + 5, fill="#f04040", width=2)
+                canvas.create_line(x - 5, y + 5, x + 5, y - 5, fill="#f04040", width=2)
+
     def show_model() -> None:
         sel = model_list.curselection()
         if not opts.models:
             canvas.delete("all")
-            title.configure(text="Add an STL file to start")
+            title.configure(text="Add a model file to start")
             return
         path = opts.models[sel[0] if sel else 0]
-        title.configure(text=Path(path).name)
+        title.configure(text=f"{Path(path).name}  (drag to turn, wheel to zoom)")
         try:
             mesh = load_mesh(Path(path))
         except Exception as e:  # show any load problem in the window
             write_log(f"error: {path}: {e}\n")
             return
-        cw, ch = max(canvas.winfo_width(), 400), max(canvas.winfo_height(), 400)
-        side = min(cw, ch, 700)
-        show_array(render_thumbnail(mesh, (side, side)))
+        state["mode"] = "model"
+        set_parts([(mesh, BASE_COLOR)])
+        show_3d()
+
+    def redraw(*_):
+        if state["mode"] == "layers":
+            show_layer()
+        else:
+            show_3d()
+
+    def on_press(e) -> None:
+        state["drag"] = (e.x, e.y, state["yaw"], state["pitch"], False)
+
+    def on_motion(e) -> None:
+        d = state["drag"]
+        if d is None or state["mode"] == "layers":
+            return
+        x0, y0, yaw0, pitch0, moved = d
+        if not moved and abs(e.x - x0) + abs(e.y - y0) < 4:
+            return
+        state["drag"] = (x0, y0, yaw0, pitch0, True)
+        state["yaw"] = yaw0 + (e.x - x0) * 0.4
+        state["pitch"] = max(-89.0, min(89.0, pitch0 + (e.y - y0) * 0.4))
+        if not state["pending"]:  # render at most one frame at a time while dragging
+            state["pending"] = True
+
+            def frame():
+                state["pending"] = False
+                show_3d(fast=True)
+            root.after(15, frame)
+
+    def on_release(e) -> None:
+        d, state["drag"] = state["drag"], None
+        if d is None or state["mode"] == "layers":
+            return
+        if d[4]:
+            show_3d()  # full quality after turning
+        elif state["mode"] == "3d":
+            edit_support(e.x, e.y)
+
+    def on_wheel(e) -> None:
+        if state["mode"] == "layers":
+            return
+        up = getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4
+        state["zoom"] = max(0.5, min(20.0, state["zoom"] * (1.2 if up else 1 / 1.2)))
+        show_3d()
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_motion)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    canvas.bind("<MouseWheel>", on_wheel)
+    canvas.bind("<Button-4>", on_wheel)
+    canvas.bind("<Button-5>", on_wheel)
+
+    def show_job() -> None:
+        job = state["job"]
+        parts = [(job.mesh, BASE_COLOR)]
+        if job.supports and job.supports.mesh is not None:
+            parts.append((job.supports.mesh, SUPPORT_COLOR))
+        state["mode"] = "3d"
+        set_parts(parts)
+        if job.supports:
+            sp = job.supports
+            hint = "click the model to add a support, a support to remove it" if job.support_settings else ""
+            title.configure(text=f"{state['job_name']}: {sp.on_plate + sp.on_model} supports  ({hint})")
+        else:
+            title.configure(text=f"{state['job_name']}  (no supports: tick Supports to add them)")
+        n_edits = len(state["edits"].added) + len(state["edits"].removed)
+        clear_btn.configure(state="normal" if n_edits else "disabled")
+        show_3d()
+
+    def prepare_worker(argv: list[str], selected: str | None) -> None:
+        pipe = _Pipe()
+        try:
+            args = build_parser().parse_args(argv)
+            with contextlib.redirect_stdout(pipe), contextlib.redirect_stderr(pipe):
+                printer, resin = load_printer(args.printer), load_resin(args.resin, args.set)
+                jobs = plan_jobs(args)
+                name, models = next(((n, m) for n, m in jobs if selected and str(m[0]) == selected), jobs[0])
+                frame = frame_of(models, args)
+                edits = state["edits"] if state["edits"].frame == frame else SupportEdits(frame=frame)
+                job = prepare(models, args, printer, resin, edits)
+            events.put(("prepared", (name, job, edits)))
+        except SystemExit:
+            events.put(("log", "error: bad settings\n"))
+        except Exception as e:  # report anything in the window
+            events.put(("log", f"error: {e}\n"))
+        events.put(("done", None))
+
+    def start_preview() -> None:
+        if state["busy"]:
+            return
+        try:
+            o = current_options()
+            argv = options_to_argv(o)
+        except ValueError as e:
+            messagebox.showerror("goo slicer", str(e))
+            return
+        sel = model_list.curselection()
+        selected = opts.models[sel[0]] if sel else None
+        set_busy(True)
+        write_log("preparing the 3D preview...\n")
+        threading.Thread(target=prepare_worker, args=(argv, selected), daemon=True).start()
+
+    def edit_support(cx: int, cy: int) -> None:
+        job, view = state["job"], state["view"]
+        if job is None or view is None or job.support_settings is None or state["busy"]:
+            return
+        hit = view.pick(cx, cy)
+        if hit is None:
+            return
+        part, _, point = hit
+        edits = state["edits"]
+        if part == 0:
+            edits.added.append([round(float(c), 3) for c in point])
+        else:
+            contacts = np.array(job.supports.contacts) if job.supports.contacts else np.empty((0, 3))
+            if not len(contacts):
+                return
+            d = np.hypot(contacts[:, 0] - point[0], contacts[:, 1] - point[1])
+            k = int(np.argmin(d))
+            if d[k] > 2.5:
+                return
+            c = contacts[k]
+            near_added = [a for a in edits.added if np.linalg.norm(np.array(a) - c) < 0.5]
+            if near_added:
+                edits.added.remove(near_added[0])
+            else:
+                edits.removed.append([round(float(v), 3) for v in c])
+        regenerate()
+
+    def regenerate() -> None:
+        job = state["job"]
+        set_busy(True)
+
+        def work():
+            try:
+                h = job.hollowing
+                avoid = inside_hole(h.holes, job.support_settings.tip_diameter_mm) if h and h.holes else None
+                before = job.supports.skipped
+                new = generate_supports(job.mesh, job.support_settings, avoid,
+                                        added=state["edits"].added, removed=state["edits"].removed)
+                if new.skipped > before:
+                    events.put(("log", "that spot can't take a support (only surfaces facing down can)\n"))
+                    state["edits"].added.pop()
+                    new = generate_supports(job.mesh, job.support_settings, avoid,
+                                            added=state["edits"].added, removed=state["edits"].removed)
+                job.supports = new
+                events.put(("prepared", (state["job_name"], job, state["edits"])))
+            except Exception as e:  # report anything in the window
+                events.put(("log", f"error: {e}\n"))
+            events.put(("done", None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def clear_edits() -> None:
+        state["edits"] = SupportEdits(frame=state["edits"].frame)
+        if state["job"] is not None and state["job"].support_settings is not None:
+            regenerate()
+
+    view3d_btn.configure(command=start_preview)
+    clear_btn.configure(command=clear_edits)
 
     def refresh_models() -> None:
         model_list.delete(0, "end")
@@ -327,7 +524,8 @@ def run(models: list[str] | None = None) -> int:
             show_model()
 
     def add_models() -> None:
-        paths = filedialog.askopenfilenames(title="Add STL files", filetypes=[("STL", "*.stl *.STL"), ("All", "*")])
+        pattern = " ".join(f"*{e} *{e.upper()}" for e in FORMATS)
+        paths = filedialog.askopenfilenames(title="Add model files", filetypes=[("Models", pattern), ("All", "*")])
         opts.models += [str(Path(p)) for p in paths]
         state["file"] = None
         refresh_models()
@@ -345,7 +543,7 @@ def run(models: list[str] | None = None) -> int:
 
     def show_layer(*_):
         lf: LayerFile | None = state["file"]
-        if lf is None:
+        if lf is None or state["mode"] != "layers":
             return
         i = int(float(slider.get()))
         crop = state["crop"] if v["zoom"].get() else None
@@ -364,6 +562,7 @@ def run(models: list[str] | None = None) -> int:
             messagebox.showerror("goo slicer", f"Can't open {path}:\n{e}")
             return
         state["file"] = lf
+        state["mode"] = "layers"
         state["crop"] = lf.bounds()
         title.configure(text=path.name)
         slider.configure(to=max(len(lf) - 1, 0))
@@ -385,6 +584,7 @@ def run(models: list[str] | None = None) -> int:
     v["zoom"].trace_add("write", show_layer)
     open_btn.configure(command=open_dialog)
     uv_btn.configure(command=open_uvtools)
+    slider.bind("<ButtonPress-1>", lambda e: state.update(mode="layers") if state["file"] else None)
     root.bind("<Left>", lambda e: slider.set(max(0, slider.get() - 1)) or show_layer())
     root.bind("<Right>", lambda e: slider.set(slider.get() + 1) or show_layer())
 
@@ -420,17 +620,28 @@ def run(models: list[str] | None = None) -> int:
             branching=v["branching"].get(), xy_mm=v["xy_mm"].get(),
             elephant_foot_mm=v["elephant_foot_mm"].get(), z_bleed_mm=v["z_bleed_mm"].get())
 
+    def set_busy(busy: bool) -> None:
+        state["busy"] = busy
+        for b in (slice_btn, cal_btn, view3d_btn):
+            b.configure(state="disabled" if busy else "normal")
+
     def start(make_argv) -> None:
         if state["busy"]:
             return
         try:
-            argv = make_argv(current_options())
-        except ValueError as e:
+            o = current_options()
+            argv = make_argv(o)
+            edits = state["edits"]
+            if make_argv is options_to_argv and o.supports and (edits.added or edits.removed):
+                out = Path(o.output_dir.strip() or ".")
+                out.mkdir(parents=True, exist_ok=True)
+                path = out / f"{state['job_name'] or 'supports'}.supports.json"
+                edits.save(path)
+                argv += ["--support-edits", str(path)]
+        except (ValueError, OSError) as e:
             messagebox.showerror("goo slicer", str(e))
             return
-        state["busy"] = True
-        slice_btn.configure(state="disabled")
-        cal_btn.configure(state="disabled")
+        set_busy(True)
         progress["value"] = 0
         write_log("$ gooslicer " + shlex.join(argv) + "\n")
         threading.Thread(target=worker, args=(argv,), daemon=True).start()
@@ -449,10 +660,18 @@ def run(models: list[str] | None = None) -> int:
                             state["outputs"].append(Path(line.split("wrote", 1)[1].strip()))
                 elif kind == "progress":
                     progress["value"] = value
+                elif kind == "prepared":
+                    state["job_name"], state["job"], state["edits"] = value
+                    state["file"] = None
+                    show_job()
+                    sp = state["job"].supports
+                    write_log("3D preview ready" + (f": {sp.on_plate + sp.on_model} supports, "
+                                                   f"{len(state['edits'].added)} added and "
+                                                   f"{len(state['edits'].removed)} removed by hand\n" if sp else "\n"))
+                elif kind == "done" and value is None:  # a preview or support edit finished
+                    set_busy(False)
                 elif kind == "done":
-                    state["busy"] = False
-                    slice_btn.configure(state="normal")
-                    cal_btn.configure(state="normal")
+                    set_busy(False)
                     progress["value"] = 1.0 if value == 0 else progress["value"]
                     write_log("done\n\n" if value == 0 else f"finished with problems (exit code {value})\n\n")
                     if state["outputs"]:
@@ -462,7 +681,7 @@ def run(models: list[str] | None = None) -> int:
             pass
         root.after(50, poll)
 
-    canvas.bind("<Configure>", lambda e: show_layer() if state["file"] else None)
+    canvas.bind("<Configure>", redraw)
     root.after(50, poll)
     root.after(200, refresh_models)
     root.mainloop()

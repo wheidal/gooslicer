@@ -87,7 +87,7 @@ class SupportResult:
     trunks: int = 0  # branching: trunks that carry several supports
     branched: int = 0  # branching: supports that hang off a trunk
     rafts: int = 0
-    extra: dict = field(default_factory=dict)
+    contacts: list = field(default_factory=list)  # (x, y, z) where each support touches the model
 
     def summary(self) -> dict:
         return {"on_plate": self.on_plate, "on_model": self.on_model, "skipped": self.skipped,
@@ -117,10 +117,9 @@ def frustum(a: np.ndarray, b: np.ndarray, ra: float, rb: float, sections: int = 
         np.stack([np.full(sections, ca), k1, k], axis=1),
         np.stack([np.full(sections, cb), k + sections, k1 + sections], axis=1),
     ])
-    m = trimesh.Trimesh(verts, faces, process=False)
-    if m.volume < 0:
-        m.invert()
-    return m
+    # Outward-facing by construction: e1, e2, u are right-handed, so the rings run
+    # anticlockwise seen from b, and the side and cap faces above wind outwards.
+    return trimesh.Trimesh(verts, faces, process=False)
 
 
 def support_points(model: trimesh.Trimesh, s: SupportSettings) -> tuple[np.ndarray, np.ndarray]:
@@ -157,10 +156,12 @@ def support_points(model: trimesh.Trimesh, s: SupportSettings) -> tuple[np.ndarr
 
     # Local low points: vertices lower than all their neighbours (islands start there).
     v = model.vertices
-    lows = []
-    for i, nbrs in enumerate(model.vertex_neighbors):
-        if nbrs and v[i, 2] < v[nbrs, 2].min():
-            lows.append(v[i])
+    z = v[:, 2]
+    e = model.edges  # both directions of every face edge
+    lowest_nbr = np.full(len(v), np.inf)
+    np.minimum.at(lowest_nbr, e[:, 0], z[e[:, 1]])
+    np.minimum.at(lowest_nbr, e[:, 1], z[e[:, 0]])
+    lows = v[z < lowest_nbr]
     for p in lows:
         if len(pts) == 0 or np.min(np.hypot(*(pts[:, :2] - p[:2]).T) + 2 * np.abs(pts[:, 2] - p[2])) > s.spacing_mm / 2:
             pts = np.vstack([pts, p])
@@ -245,11 +246,17 @@ class _Support:
     trunk: int = -1  # index of the trunk carrying it (branching), or -1
 
 
-def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None) -> SupportResult:
+REMOVE_RADIUS_MM = 1.5  # a removed point takes away automatic points this close
+
+
+def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None,
+             added=(), removed=()) -> SupportResult:
     """Supports for a model that has already been lifted (its lowest point at s.lift_mm).
 
     `avoid(point) -> bool` drops support points (for example inside drain holes,
-    which will be cut away).
+    which will be cut away). `added` and `removed` are points edited by hand:
+    added points get a support (they are moved onto the model's surface if
+    clicked slightly off it); automatic points near a removed point are dropped.
     """
     s.check()
     rb = s.base_diameter_mm / 2
@@ -257,8 +264,17 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None) -> SupportR
     parts: list[trimesh.Trimesh] = []
     plate: list[_Support] = []
     on_model = skipped = 0
+    contacts: list = []
     floor = s.floor
     pts, loads = support_points(model, s)
+    if len(removed) and len(pts):
+        near = cKDTree(np.asarray(removed, float)).query(pts, distance_upper_bound=REMOVE_RADIUS_MM)[0]
+        keep = ~np.isfinite(near)
+        pts, loads = pts[keep], loads[keep]
+    if len(added):
+        extra = np.asarray(added, float).reshape(-1, 3)
+        pts = np.vstack([pts, extra]) if len(pts) else extra
+        loads = np.concatenate([loads, np.zeros(len(extra))])
     for p, load in zip(pts, loads):
         if avoid is not None and avoid(p):
             continue
@@ -282,6 +298,7 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None) -> SupportR
             skipped += 1
             continue
         anchor = np.array([x, y, z_hit - s.penetration_mm])
+        contacts.append((float(x), float(y), float(z)))
         if gap < 2 * s.tip_length_mm + 0.5:  # short strut: a tip at each end
             mid = np.array([x, y, (z + z_hit) / 2])
             pieces = [frustum(anchor, mid, rt, rp), frustum(mid, top, rp, rt)]
@@ -315,8 +332,9 @@ def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None) -> SupportR
     rafts = _rafts(columns, s, parts) if s.raft and columns else 0
     parts = [m for m in parts if m is not None]
     mesh = trimesh.util.concatenate(parts) if parts else None
+    contacts += [(sp.x, sp.y, sp.z) for sp in plate]
     return SupportResult(mesh, len(plate), on_model, skipped, braces=braces, trunks=len(trunks),
-                         branched=sum(len(t["members"]) for t in trunks), rafts=rafts)
+                         branched=sum(len(t["members"]) for t in trunks), rafts=rafts, contacts=contacts)
 
 
 def _branch(plate: list[_Support], cols: Columns, s: SupportSettings) -> list[dict]:

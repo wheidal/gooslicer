@@ -290,6 +290,26 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
   - `gooslicer calibrate --bar T` prints the value.
 - **Not yet:** per-pixel gray exposure tests.
 
+### Daily-driver additions (2026-12-15)
+
+- **Model files:** STL, 3MF, OBJ, PLY, OFF. Files with several objects become one mesh, with positions kept. 3MF files in other units are converted to mm (needs `lxml`); the other formats have no unit and are taken as mm.
+- **USB (`usb.py`):**
+  - `--to-usb [--usb-drive MOUNT|LABEL] [--eject]` on `slice`, plus `gooslicer usb [FILES] [--eject]`.
+  - Drives are mounted partitions of removable or hot-plug disks, found with `lsblk -J -l`.
+  - The copy goes to `NAME.part`, then fsync, rename and directory fsync, so a stick pulled out early never holds a partial file under the real name. Free space is checked first.
+  - Eject is `udisksctl unmount` + `power-off`.
+- **Watch folder:** `gooslicer watch FOLDER [slice options]` takes the same options as `slice`, since both share one parent parser.
+  - Every model saved in FOLDER is sliced into FOLDER/sliced (or `-o DIR`) once its size and mtime are the same in two checks in a row.
+  - At start it catches up on files with no up-to-date `.goo`. `--once` for scripts and tests.
+- **Window, 3D view:**
+  - A numpy renderer: triangles are drawn as row spans, far to near. It records the face under each pixel for picking (0.3 s per frame for the Rook; the old per-triangle loop took 1 s). Drag to turn, wheel to zoom.
+  - "3D preview" runs `job.prepare` (orientation, lift, hollowing, supports) without slicing. The model shows in blue and supports in grey.
+  - Clicking the model adds a support there (only downward-facing surfaces can take one). Clicking a support removes the nearest contact within 2.5 mm.
+  - Edits are kept as points in the prepared frame and saved as `NAME.supports.json`, then given to `slice --support-edits`. The file records the settings that decide the frame (models, scale, rotation, orientation, lift, plate layout); different settings are refused.
+- **Code layout:** `job.py` holds preparation (`prepare`) and slicing (`slice_prepared`). `cli.py` parses, prints and writes reports; the window uses `job.py` directly for previews.
+- **Speed (Rook, 8 threads):** plain 17 → 14.7 s; with supports 35 → 18.4 s. Support preparation went from 12.4 s to 1.9 s (vectorized low-point search; frustums no longer compute their volume to check orientation). Cavity linking in the checks now works only inside the cavities' bounding box, and cavity sizes and centres moved to the per-layer analysis on the worker threads.
+- **Docs:** `docs/FIRST_PRINT.md`: safety, preparation, the calibration prints, washing and curing, and a table of failures with what to change.
+
 ## 9. Phases
 
 1. **Core:** STL load, transform/place, slice, rasterize, PNG preview. Checked with tests. ✅ *Done 2026-12-15: 21 tests; a 115k-triangle, 1,060-layer model slices in about 11 s using about 240 MB.*

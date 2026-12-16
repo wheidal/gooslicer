@@ -16,16 +16,32 @@ class MeshError(Exception):
     pass
 
 
+FORMATS = (".stl", ".3mf", ".obj", ".ply", ".off")
+
+
 def load_mesh(path: str | Path) -> trimesh.Trimesh:
+    """Read a model file. STL, 3MF, OBJ, PLY and OFF; a file with several objects
+    (a 3MF plate, an OBJ with groups) becomes one mesh, keeping their positions.
+    Lengths are millimetres: 3MF files that state another unit are converted;
+    STL, OBJ, PLY and OFF have no unit and are taken as millimetres."""
     path = Path(path)
-    if path.suffix.lower() != ".stl":
-        raise MeshError(f"{path}: only STL files are supported")
+    ext = path.suffix.lower()
+    if ext not in FORMATS:
+        raise MeshError(f"{path}: can't read {ext or 'files without an extension'} "
+                        f"(supported: {', '.join(f[1:].upper() for f in FORMATS)})")
     if not path.is_file():
         raise MeshError(f"{path}: file not found")
     try:
-        mesh = trimesh.load(path, file_type="stl", force="mesh")
+        loaded = trimesh.load(path, file_type=ext[1:])
+        if isinstance(loaded, trimesh.Scene):
+            if ext == ".3mf" and loaded.units and loaded.units not in ("mm", "millimeter", "millimeters"):
+                loaded = loaded.convert_units("mm")
+            meshes = [g for g in loaded.dump() if isinstance(g, trimesh.Trimesh) and len(g.faces)]
+            mesh = trimesh.util.concatenate(meshes) if meshes else None
+        else:
+            mesh = loaded
     except Exception as e:  # trimesh raises many exception types on bad files
-        raise MeshError(f"{path}: could not read STL ({e})") from e
+        raise MeshError(f"{path}: could not read {ext[1:].upper()} ({e})") from e
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
         raise MeshError(f"{path}: no triangles found")
     return mesh
