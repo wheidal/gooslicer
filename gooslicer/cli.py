@@ -20,12 +20,13 @@ from .export import encode_layer, header_fields, layer_definition
 from .formats import goo
 from .arrange import arrange
 from .checks import Checker, Issue, analyze
-from .hollow import HollowError, hollow
+from .hollow import HollowError, hollow, inside_hole
 from .mesh import MeshError, load_mesh, place, repair, transform
 from .pipeline import default_workers, in_order
 from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
 from .render import render_thumbnail
 from .slice import Slicer
+from .supports import SupportSettings, generate as generate_supports, lift as lift_model
 
 DEFAULT_PRINTER = "mars5ultra"
 DEFAULT_RESIN = "elegoo-standard-grey-0.05"
@@ -84,6 +85,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--drain-diameter", type=float, default=3.0, metavar="MM")
     s.add_argument("--hollow-voxel", type=float, metavar="MM",
                    help="grid size for hollowing (default: automatic, 0.1-0.25 mm)")
+    s.add_argument("--supports", action="store_true",
+                   help="lift the model and add supports under overhangs and low points")
+    s.add_argument("--lift", type=float, default=SupportSettings.lift_mm, metavar="MM",
+                   help=f"height of the model above the plate with --supports (default {SupportSettings.lift_mm})")
+    s.add_argument("--support-angle", type=float, default=SupportSettings.overhang_deg, metavar="DEG",
+                   help=f"support surfaces flatter than this, from horizontal (default {SupportSettings.overhang_deg:g})")
+    s.add_argument("--support-spacing", type=float, default=SupportSettings.spacing_mm, metavar="MM",
+                   help=f"distance between supports (default {SupportSettings.spacing_mm:g})")
+    s.add_argument("--tip-diameter", type=float, default=SupportSettings.tip_diameter_mm, metavar="MM",
+                   help=f"where a support touches the model (default {SupportSettings.tip_diameter_mm:g})")
+    s.add_argument("--support-diameter", type=float, default=SupportSettings.pillar_diameter_mm, metavar="MM",
+                   help=f"pillar thickness (default {SupportSettings.pillar_diameter_mm:g})")
     s.add_argument("--no-repair", action="store_true", help="don't try to fix the mesh")
     s.add_argument("--no-checks", action="store_true",
                    help="skip the island / suction cup / resin trap checks (faster)")
@@ -167,11 +180,33 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     if not lo_lh <= lh <= hi_lh:
         raise MeshError(f"layer height {lh} mm is outside the printer's range {lo_lh}-{hi_lh} mm")
 
+    supports = sset = None
+    if args.supports:
+        sset = SupportSettings(overhang_deg=args.support_angle, spacing_mm=args.support_spacing,
+                               lift_mm=args.lift, tip_diameter_mm=args.tip_diameter,
+                               pillar_diameter_mm=args.support_diameter)
+        sset.check()
+        mesh = lift_model(mesh, sset)
+        if mesh.bounds[1][2] > printer.build_volume_mm[2]:
+            raise MeshError(f"with a {args.lift} mm lift the model is {mesh.bounds[1][2]:.1f} mm tall; "
+                            f"the printer can do {printer.build_volume_mm[2]} mm")
+
     hollowing = None
     if args.hollow:
-        hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel)
+        # On a lifted model, holes slope at most 35 degrees so they don't open up
+        # the bottom, where the supports hold the model.
+        hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel,
+                           max_slope_deg=35.0 if sset else 65.0)
         result["hollow"] = hollowing.summary() if hollowing else None
 
+    if sset:
+        avoid = inside_hole(hollowing.holes, sset.tip_diameter_mm) if hollowing and hollowing.holes else None
+        supports = generate_supports(mesh, sset, avoid)
+        result["supports"] = {**supports.summary(), "settings": sset.__dict__}
+
+    model_only = mesh
+    if supports and supports.mesh is not None:
+        mesh = trimesh.util.concatenate([mesh, supports.mesh])
     slicer = Slicer(mesh, printer, lh, antialias=args.anti_alias)
     n = slicer.num_layers
     full_png = set(parse_layer_spec(args.preview_layers, n)) if preview_dir and args.preview_layers else set()
@@ -226,7 +261,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     size = mesh.bounds[1] - mesh.bounds[0]
     volume_ml = volume_mm3 / 1000
     warnings = []
-    if not mesh.is_watertight:
+    if not model_only.is_watertight:
         warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview")
     if empty_layers:
         warnings.append(f"{empty_layers} empty layer(s)")
@@ -255,6 +290,10 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     print(f"  layers      {n} @ {lh} mm")
     print(f"  resin       {volume_ml:.2f} ml, {volume_ml * resin.density_g_ml:.1f} g")
     print(f"  print time  {format_duration(seconds)} (estimate)")
+    if supports:
+        extra = f", {supports.skipped} point(s) too close above the model to support" if supports.skipped else ""
+        print(f"  supports    {supports.on_plate} on the plate, {supports.on_model} on the model "
+              f"(model lifted {args.lift} mm){extra}")
     if args.hollow:
         if hollowing:
             print(f"  hollowed    {hollowing.cavities} cavit{'y' if hollowing.cavities == 1 else 'ies'}, "

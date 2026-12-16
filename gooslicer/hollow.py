@@ -148,7 +148,7 @@ def choose_pitch(mesh: trimesh.Trimesh, wall_mm: float) -> float:
 
 def hollow(mesh: trimesh.Trimesh, printer: Printer, wall_mm: float, holes: str | list = "auto",
            hole_diameter_mm: float = 3.0, pitch: float | None = None,
-           min_cavity_mm3: float = 20.0) -> Hollowing | None:
+           min_cavity_mm3: float = 20.0, max_slope_deg: float = 65.0) -> Hollowing | None:
     """Work out the cavity and drain holes for a placed model; None if nothing is thick enough."""
     if wall_mm <= 0:
         raise HollowError("wall thickness must be positive")
@@ -182,7 +182,7 @@ def hollow(mesh: trimesh.Trimesh, printer: Printer, wall_mm: float, holes: str |
     radius = hole_diameter_mm / 2
     if holes == "auto":
         for lab in kept:
-            result.holes += _auto_holes(labels == lab, cavity, solid, result, radius)
+            result.holes += _auto_holes(labels == lab, cavity, solid, result, radius, max_slope_deg)
     elif holes != "none":
         result.holes += [_manual_hole(np.asarray(p, dtype=float), cavity, result, radius) for p in holes]
     return result
@@ -194,7 +194,7 @@ def _center(result: Hollowing, k: float, r: float, c: float) -> np.ndarray:
 
 
 def _auto_holes(comp: np.ndarray, cavity: np.ndarray, solid: np.ndarray, result: Hollowing,
-                radius: float) -> list[DrainHole]:
+                radius: float, max_slope_deg: float = 65.0) -> list[DrainHole]:
     """Two holes from the bottom of one cavity, out through the shortest wall path.
 
     Holes start just above the cavity's lowest point and run sideways or slope
@@ -212,7 +212,7 @@ def _auto_holes(comp: np.ndarray, cavity: np.ndarray, solid: np.ndarray, result:
 
     nk, nr, nc = solid.shape
     found = []  # (wall length mm, azimuth, direction, entry, exit) in index space
-    for elev in np.radians([0, 20, 35, 50, 65]):
+    for elev in np.radians([e for e in (0, 20, 35, 50, 65) if e <= max_slope_deg]):
         for az in np.linspace(0, 2 * np.pi, 24, endpoint=False):
             d = np.array([-np.sin(elev), -np.sin(az) * np.cos(elev), np.cos(az) * np.cos(elev)])
             entry = start.copy() if solid[_idx(start)] and not comp[_idx(start)] else None
@@ -274,3 +274,15 @@ def _manual_hole(point: np.ndarray, cavity: np.ndarray, result: Hollowing, radiu
         raise HollowError(f"drain hole position {point.tolist()} is inside the cavity")
     d /= length
     return DrainHole(target - d * 2 * result.pitch, point + d * 1.0, radius, auto=False)
+
+
+def inside_hole(holes: list[DrainHole], margin: float = 0.0):
+    """A test for points inside any of the holes (grown by margin)."""
+    def test(p: np.ndarray) -> bool:
+        for h in holes:
+            u = h.end - h.start
+            t = np.clip(np.dot(p - h.start, u) / np.dot(u, u), 0, 1)
+            if np.linalg.norm(p - (h.start + t * u)) <= h.radius + margin:
+                return True
+        return False
+    return test

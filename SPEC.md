@@ -13,7 +13,7 @@ A command-line slicer for MSLA resin printers. It targets the Elegoo Mars 5 Ultr
 | Automation | Scriptable CLI, batch slicing of many files, deterministic output, non-zero exit codes on failure. |
 
 ### Non-goals (v1)
-- Generating supports (planned for a later phase; see §10, and the design must leave room for it).
+- Clever supports: the generator (§7) is a simple first version: straight pillars, no branching, no manual editing.
 - GUI or 3D viewer (CLI first; a GUI may come later).
 - Windows / macOS.
 - OBJ / 3MF input.
@@ -66,6 +66,7 @@ gooslicer send FILE.goo           # (phase 5) Wi-Fi upload
 | `--copies N` | N copies of each model (on one plate per model, or on the shared `--plate`) |
 | `--spacing MM` | gap between models on a plate (default 3) |
 | `--threads N` | layers worked on at once (default: number of cores, at most 8) |
+| `--supports` | lift the model and add supports (`--lift`, `--support-angle`, `--support-spacing`, `--tip-diameter`, `--support-diameter`) |
 | `--report FILE.json` | write a machine-readable report |
 | `--strict` | exit code 2 if any check finds a problem (islands, suction cups, resin traps) |
 | `-o OUT` | output file, or a directory in batch mode |
@@ -213,7 +214,12 @@ tests/
 ```
 
 - **Pluggable printers and formats:** new printers are new TOML files. A new file format is a new class in `formats/` that writes the `PrintFile` interface (header fields + streaming layer iterator).
-- **Supports later:** support generation will be a mesh stage between `place` and `hollow`, adding support geometry to the scene. Nothing in the slice or raster stages should assume there is only one mesh.
+- **Supports (`supports.py`, `--supports`), first version, 2026-12-15:**
+  - The model is lifted (`--lift`, default 5 mm). Hollowing runs on the lifted model (drain holes slope at most 35° so they don't open the bottom), then supports are added as meshes and sliced together with the model; the nonzero fill merges the overlapping shells.
+  - Support points: on faces whose normal points down more steeply than the overhang angle (`--support-angle`, default 45° from horizontal), surface samples are grouped into `--support-spacing` cells (default 3 mm); in each cell, the lowest point of each overhang at a different height is kept. Every local low vertex is added too (where islands start). Points inside drain holes are dropped.
+  - Each support: a contact tip (0.5 mm, reaching 0.3 mm into the model), a 1.2 mm pillar straight down and a 3 mm base pad on the plate. If the model is below, the support stands on the model, ending in a second tip; short gaps get a two-tip strut. Points with another underside below (overlapping shells) or less than 0.6 mm above the model are skipped and counted.
+  - Results: Rook 88 on the plate, 127 on the model, no islands (the existing suction cup remains); hollowed ball with supports: no islands, no traps (also checked in UVtools).
+  - Not yet: branching or angled supports, a raft, cross-bracing for tall pillars, avoiding visible faces, editing support points by hand.
 - **Library use:** the same functions can be imported from Python, although the CLI is the only interface that's officially supported.
 
 Dependencies: `numpy`, `scipy`, `trimesh`, `networkx` (winding repair), `Pillow`, `opencv-python-headless` (fast region labelling). Python ≥ 3.11.
@@ -252,7 +258,7 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 3. **Daily-driver features:** resin profiles, repair, batch mode, estimates, JSON report, island/suction checks. ✅ *Done 2026-12-15. Resin profile for ELEGOO Standard Grey added (starting point from Elegoo's Rook settings, needs calibrating).*
 4. **Hollowing + drain holes.** ✅ *Done 2026-12-15, checked against UVtools. Not printed yet.*
 5. **Wi-Fi upload:** needs research into the Mars 5 Ultra's network protocol (probably Elegoo/Chitu SDCP over WebSocket, but not confirmed).
-6. **Later:** supports, GUI. *Multiple models per plate done 2026-12-15 (shelf packing of bounding rectangles; a part is turned 90° if that makes it fit).* *Anti-aliasing done 2026-12-15 (not printed yet).*
+6. **Later:** GUI. *Supports, first version, done 2026-12-15 (see §7).* *Multiple models per plate done 2026-12-15 (shelf packing of bounding rectangles; a part is turned 90° if that makes it fit).* *Anti-aliasing done 2026-12-15 (not printed yet).*
 
 ## 10. Open questions
 

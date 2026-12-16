@@ -33,6 +33,7 @@ gooslicer slice parts/*.stl -o out/ --report out/report.json   # batch: one .goo
 gooslicer slice rook.stl --copies 4                # four on one plate
 gooslicer slice a.stl b.stl c.stl --plate -o plate.goo   # several models on one plate
 gooslicer slice bust.stl --hollow 2                # 2 mm walls, two automatic drain holes
+gooslicer slice part.stl --supports                # lift 5 mm and add supports
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5
 gooslicer slice model.stl --aa 4                   # anti-aliasing: smoother surfaces
 gooslicer slice model.stl --strict                 # exit code 2 if a check finds a problem
