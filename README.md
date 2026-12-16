@@ -34,6 +34,7 @@ gooslicer slice rook.stl --copies 4                # four on one plate
 gooslicer slice a.stl b.stl c.stl --plate -o plate.goo   # several models on one plate
 gooslicer slice bust.stl --hollow 2                # 2 mm walls, two automatic drain holes
 gooslicer slice part.stl --supports                # lift 5 mm and add supports
+gooslicer slice part.stl --supports --orient --branching   # choose the orientation, share trunks
 gooslicer gui part.stl                             # the window: settings, slicing, layer viewer
 gooslicer calibrate                                # test prints at 5 exposures + what to measure
 gooslicer calibrate --square 10.06 --base 44.2      # measurements -> [compensation] settings

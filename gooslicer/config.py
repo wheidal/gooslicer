@@ -151,6 +151,7 @@ class Resin:
     data: dict[str, Any]  # the full profile as loaded
     xy_offset_mm: float = 0.0  # grow (+) or shrink (-) every layer's outline
     elephant_foot_mm: float = 0.0  # extra shrink of the bottom layers
+    z_bleed_mm: float = 0.0  # how far light bleed thickens surfaces facing the plate
     dynamic: Dynamic | None = None
 
 
@@ -252,6 +253,7 @@ def load_resin(name: str, overrides: list[str] | None = None) -> Resin:
         data=d,
         xy_offset_mm=_num(d, "compensation.xy_mm", path, -0.5, 0.5, 0.0),
         elephant_foot_mm=_num(d, "compensation.elephant_foot_mm", path, 0.0, 1.0, 0.0),
+        z_bleed_mm=_num(d, "compensation.z_bleed_mm", path, 0.0, 1.0, 0.0),
         dynamic=_dynamic(d, path),
     )
 

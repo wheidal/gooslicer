@@ -35,6 +35,9 @@ def _label(mask: np.ndarray, connectivity: int) -> tuple[np.ndarray, int]:
     return labels, n - 1
 # Cavities with a smaller largest cross-section are ignored (pinholes, slicing noise).
 MIN_CAVITY_AREA_MM2 = 0.1
+# ... and cavities only 1-2 layers deep (pockets between overlapping support pads
+# on a raft, for example): too shallow to hold suction or a useful amount of resin.
+MIN_CAVITY_LAYERS = 3
 # Islands smaller than this (about 30 pixels, 0.1 x 0.1 mm) are ignored: isolated
 # stair-step pixels on sloping edges, depending on where the model sits on the pixel grid.
 MIN_ISLAND_AREA_MM2 = 0.01
@@ -144,7 +147,8 @@ class _Record:
 
 
 class Checker:
-    def __init__(self, printer: Printer):
+    def __init__(self, printer: Printer, min_cavity_layers: int = MIN_CAVITY_LAYERS):
+        self.min_cavity_layers = min_cavity_layers
         self.printer = printer
         px, py = printer.pixel_size_mm
         self.pixel_area = px * py
@@ -184,7 +188,8 @@ class Checker:
         for root, recs in groups.items():
             biggest = max(recs, key=lambda r: r.area_px)
             area = biggest.area_px * self.pixel_area
-            if area < MIN_CAVITY_AREA_MM2:
+            depth = len({r.layer for r in recs})
+            if area < MIN_CAVITY_AREA_MM2 or depth < self.min_cavity_layers:
                 continue
             kind = "suction_cup" if self.uf.vented[root] else "resin_trap"
             x, y = self._xy(biggest.row, biggest.col)

@@ -1,7 +1,8 @@
 """Outline compensation: grow or shrink each layer by whole pixels.
 
 Over-exposure makes parts slightly too big (holes too small); a negative
-XY offset fixes both. Bottom layers are exposed far longer and spread more
+XY offset fixes both. Light bleeding through the layers thickens surfaces
+that face the plate (see z_compensate). Bottom layers are exposed far longer and spread more
 ("elephant's foot"), so they shrink by an extra amount, fading out over the
 transition layers in step with their exposure.
 """
@@ -55,3 +56,52 @@ def offset_layer(layer: Layer, px: int, printer: Printer) -> Layer:
 
 def compensate(layer: Layer, resin: Resin, printer: Printer) -> Layer:
     return offset_layer(layer, offset_px(layer.index, resin, printer), printer)
+
+
+def bleed_layers(resin: Resin, layer_height: float) -> int:
+    """Light bleed in whole layers."""
+    return int(round(resin.z_bleed_mm / layer_height)) if resin.z_bleed_mm > 0 else 0
+
+
+def _in_window(layer: Layer | None, row0: int, col0: int, h: int, w: int, fill: bool) -> np.ndarray:
+    """layer.mask cut or padded to the window; outside the layer is `fill`."""
+    if layer is None:
+        return np.full((h, w), fill)
+    out = np.zeros((h, w), dtype=bool)
+    lh, lw = layer.mask.shape
+    r0, c0 = max(row0, layer.row0), max(col0, layer.col0)
+    r1, c1 = min(row0 + h, layer.row0 + lh), min(col0 + w, layer.col0 + lw)
+    if r0 < r1 and c0 < c1:
+        out[r0 - row0:r1 - row0, c0 - col0:c1 - col0] = layer.mask[r0 - layer.row0:r1 - layer.row0,
+                                                                    c0 - layer.col0:c1 - layer.col0]
+    return out
+
+
+def z_compensate(cur: Layer, below: list[Layer | None], above: Layer | None) -> Layer:
+    """Light bleed (Z overcure) compensation.
+
+    Exposing a layer also partly cures the resin a little way towards the plate,
+    where earlier layers left it liquid, so surfaces facing the plate come out
+    too thick. A pixel in the first n layers of such a surface is left dark when
+    the surface continues in the next layer: the light of the layers after it
+    cures it anyway. A surface only one layer from its end keeps its last layer,
+    so thin features don't vanish.
+
+    below: layers i-1 ... i-n (None below layer 0: the plate counts as solid).
+    above: layer i+1 (None after the last layer).
+    """
+    if not below or above is None or cur.mask.size == 0 or not cur.mask.any():
+        return cur
+    h, w = cur.mask.shape
+    all_below = np.ones((h, w), dtype=bool)
+    for b in below:
+        all_below &= _in_window(b, cur.row0, cur.col0, h, w, fill=True) if b is not None else True
+    drop = cur.mask & ~all_below & _in_window(above, cur.row0, cur.col0, h, w, fill=False)
+    if not drop.any():
+        return cur
+    mask = cur.mask & ~drop
+    gray = None
+    if cur.gray is not None:
+        gray = cur.gray.copy()
+        gray[drop] = 0
+    return Layer(cur.index, cur.z, mask, cur.row0, cur.col0, gray)

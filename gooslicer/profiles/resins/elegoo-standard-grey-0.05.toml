@@ -52,6 +52,7 @@ after_retract_s = 0.5
 [compensation]
 xy_mm = 0.0               # grow (+) or shrink (-) every outline; negative fixes oversized parts and small holes
 elephant_foot_mm = 0.0    # extra shrink of the bottom layers, fading out over the transition layers
+z_bleed_mm = 0.0          # light bleed: surfaces facing the plate start this much later (measure first)
 
 # Optional: longer wait and slower lift for large layers (uncomment to use).
 # Whether the printer's firmware follows per-layer lift speeds is not confirmed.

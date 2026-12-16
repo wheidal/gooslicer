@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import sys
@@ -20,9 +21,10 @@ from .export import encode_layer, header_fields, layer_definition
 from .formats import goo
 from .arrange import arrange
 from .checks import Checker, Issue, analyze
-from .compensate import compensate
+from .compensate import bleed_layers, compensate, z_compensate
 from .hollow import HollowError, hollow, inside_hole
 from .mesh import MeshError, load_mesh, place, repair, transform
+from .orient import auto_orient
 from .pipeline import default_workers, in_order
 from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
 from .render import render_thumbnail
@@ -98,6 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"where a support touches the model (default {SupportSettings.tip_diameter_mm:g})")
     s.add_argument("--support-diameter", type=float, default=SupportSettings.pillar_diameter_mm, metavar="MM",
                    help=f"pillar thickness (default {SupportSettings.pillar_diameter_mm:g})")
+    s.add_argument("--orient", action="store_true",
+                   help="with --supports: turn the model to need fewer supports and smaller peel areas")
+    s.add_argument("--no-raft", action="store_true", help="supports stand on the plate, without a raft")
+    s.add_argument("--no-bracing", action="store_true", help="no diagonal braces between tall supports")
+    s.add_argument("--branching", action="store_true",
+                   help="nearby supports share a trunk (less resin, fewer marks on the plate)")
     s.add_argument("--no-repair", action="store_true", help="don't try to fix the mesh")
     s.add_argument("--no-checks", action="store_true",
                    help="skip the island / suction cup / resin trap checks (faster)")
@@ -183,7 +191,13 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         if not args.no_repair:
             mesh, rep = repair(mesh)
             result.setdefault("repair", {})[str(path)] = {**rep.__dict__, "summary": rep.summary()}
-        prepared[path] = transform(mesh, args.scale, args.rotate)
+        mesh = transform(mesh, args.scale, args.rotate)
+        if args.orient:
+            o = auto_orient(mesh, printer, args.support_angle)
+            mesh = mesh.copy()
+            mesh.apply_transform(o.rotation)
+            result.setdefault("orientation", {})[str(path)] = o.summary()
+        prepared[path] = mesh
     if len(models) == 1:
         mesh = place(prepared[models[0]], printer, args.move)
         if "repair" in result:
@@ -202,7 +216,8 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     if args.supports:
         sset = SupportSettings(overhang_deg=args.support_angle, spacing_mm=args.support_spacing,
                                lift_mm=args.lift, tip_diameter_mm=args.tip_diameter,
-                               pillar_diameter_mm=args.support_diameter)
+                               pillar_diameter_mm=args.support_diameter, raft=not args.no_raft,
+                               bracing=not args.no_bracing, branching=args.branching)
         sset.check()
         mesh = lift_model(mesh, sset)
         if mesh.bounds[1][2] > printer.build_volume_mm[2]:
@@ -242,20 +257,30 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     areas: list[float] = []  # exposed area of each layer, mm^2
     px, py = printer.pixel_size_mm
     compensating = resin.xy_offset_mm != 0 or resin.elephant_foot_mm != 0
+    bleed = bleed_layers(resin, lh)
+
+    @functools.lru_cache(maxsize=4 * max(1, args.threads) + bleed + 8)
+    def geometry(i: int):
+        """Layer i of the model, hollowed (shared by neighbouring layers' work)."""
+        layer = slicer.layer(i)
+        return hollowing.apply(layer, printer) if hollowing else layer
 
     def work(i: int):
-        """Everything for one layer that doesn't depend on other layers (runs on a thread)."""
-        layer = slicer.layer(i)
-        if hollowing:
-            layer = hollowing.apply(layer, printer)
+        """Everything for one layer (runs on a thread)."""
+        layer = shape = geometry(i)
+        if bleed:
+            below = [geometry(j) if j >= 0 else None for j in range(i - 1, i - bleed - 1, -1)]
+            layer = z_compensate(layer, below, geometry(i + 1) if i + 1 < n else None)
         if compensating:
             layer = compensate(layer, resin, printer)
         data = encode_layer(layer, printer) if writer else None
-        analysis = analyze(layer.mask) if checker else None
-        return layer, data, analysis
+        # Checks look at the shape before compensation: compensation adjusts the
+        # exposure so the print comes out as that shape.
+        analysis = analyze(shape.mask) if checker else None
+        return layer, shape, data, analysis
 
     with writer if writer else _NullContext():
-        for layer, data, analysis in in_order(n, work, max(1, args.threads)):
+        for layer, shape, data, analysis in in_order(n, work, max(1, args.threads)):
             lit += layer.lit_pixels
             areas.append(layer.lit_pixels * px * py)
             empty_layers += layer.pixel_count == 0
@@ -264,7 +289,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
                 settings = layer_settings(layer.index, resin, areas[-1])
                 writer.add_encoded_layer(layer_definition(z_top, settings), data)
             if checker:
-                checker.add(layer, analysis)
+                checker.add(shape, analysis)
             if sheet is not None and layer.index in sheet_idx:
                 sheet.add(layer)
             if layer.index in full_png:
@@ -302,7 +327,8 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         "price_unit": resin.price_unit,
         "print_time_s": round(seconds),
         "layer_area": peel,
-        "compensation": {"xy_mm": resin.xy_offset_mm, "elephant_foot_mm": resin.elephant_foot_mm},
+        "compensation": {"xy_mm": resin.xy_offset_mm, "elephant_foot_mm": resin.elephant_foot_mm,
+                         "z_bleed_mm": resin.z_bleed_mm, "z_bleed_layers": bleed},
         "checked": checker is not None,
         "issues": [{k: (_round(v) if isinstance(v, float) else v) for k, v in i.to_dict().items()} for i in issues],
         "warnings": warnings,
@@ -312,7 +338,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     if "placements" in result:
         print(f"  plate       {len(models)} models")
         for pl in result["placements"]:
-            turned = ", turned 90°" if pl["rotated"] else ""
+            turned = f", turned {pl['rotation_deg']}°" if pl["rotation_deg"] else ""
             print(f"                {pl['model']} at x={pl['x_mm']:.1f} y={pl['y_mm']:.1f} mm{turned}")
     print(f"  size        {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} mm")
     print(f"  layers      {n} @ {lh} mm")
@@ -321,12 +347,22 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     if peel["largest_mm2"]:
         print(f"  layer area  largest {peel['largest_mm2']:.0f} mm² (layer {peel['largest_layer']}), "
               f"biggest increase +{peel['largest_increase_mm2']:.0f} mm² (layer {peel['largest_increase_layer']})")
-    if compensating:
-        print(f"  compensated XY {resin.xy_offset_mm:+.3f} mm, elephant foot {resin.elephant_foot_mm:.3f} mm")
+    if compensating or bleed:
+        print(f"  compensated XY {resin.xy_offset_mm:+.3f} mm, elephant foot {resin.elephant_foot_mm:.3f} mm, "
+              f"light bleed {resin.z_bleed_mm:.3f} mm ({bleed} layer{'s' if bleed != 1 else ''})")
     if supports:
         extra = f", {supports.skipped} point(s) too close above the model to support" if supports.skipped else ""
-        print(f"  supports    {supports.on_plate} on the plate, {supports.on_model} on the model "
-              f"(model lifted {args.lift} mm){extra}")
+        print(f"  supports    {supports.on_plate} on the {'raft' if sset.raft else 'plate'}, "
+              f"{supports.on_model} on the model (model lifted {args.lift} mm){extra}")
+        details = []
+        if supports.trunks:
+            details.append(f"{supports.branched} on {supports.trunks} shared trunks")
+        if supports.braces:
+            details.append(f"{supports.braces} braces")
+        if supports.rafts:
+            details.append(f"{supports.rafts} raft{'s' if supports.rafts > 1 else ''}")
+        if details:
+            print(f"              {', '.join(details)}")
     if args.hollow:
         if hollowing:
             print(f"  hollowed    {hollowing.cavities} cavit{'y' if hollowing.cavities == 1 else 'ies'}, "
@@ -337,6 +373,15 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
                 print("  warning     no drain holes: the cavity will trap liquid resin")
         else:
             print(f"  hollowed    no: nothing is thicker than 2 x {args.hollow} mm walls")
+    for label, o in result.get("orientation", {}).items():
+        a, b = o["original"], o["chosen"]
+        who = f"{Path(label).name}: " if len(result["orientation"]) > 1 else ""
+        if o["changed"]:
+            print(f"  oriented    {who}overhangs {a['overhang_mm2']:.0f} -> {b['overhang_mm2']:.0f} mm², "
+                  f"largest layer {a['peel_mm2']:.0f} -> {b['peel_mm2']:.0f} mm², "
+                  f"height {a['height_mm']:.1f} -> {b['height_mm']:.1f} mm")
+        else:
+            print(f"  oriented    {who}kept as it is (no orientation was clearly better)")
     repairs = result.get("repair", {})
     for label, r in ([(None, repairs)] if "summary" in repairs else list(repairs.items())):
         if r["summary"] != "nothing to fix":
@@ -401,6 +446,10 @@ def cmd_slice(args: argparse.Namespace) -> int:
               "verified for any resin", file=sys.stderr)
     if args.copies < 1:
         raise ProfileError("--copies must be at least 1")
+    if args.orient and not args.supports:
+        raise ProfileError("--orient needs --supports (it tilts models, which then can't stand on the plate)")
+    if args.orient and args.rotate != (0.0, 0.0, 0.0):
+        raise ProfileError("use either --orient or --rotate, not both")
     if (args.plate or args.copies > 1) and args.move != (0.0, 0.0):
         raise ProfileError("--move can't be used with --plate or --copies (models are arranged automatically)")
 
@@ -458,10 +507,10 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
             lines.append(f"xy_mm = {r.xy_mm}")
         if r.elephant_foot_mm is not None:
             lines.append(f"elephant_foot_mm = {r.elephant_foot_mm}")
+        if r.bleed_mm is not None:
+            lines.append(f"z_bleed_mm = {max(r.bleed_mm, 0.0)}")
         if lines:
             print("\nAdd to the resin profile:\n\n[compensation]\n" + "\n".join(lines))
-        if r.bleed_mm is not None:
-            print(f"\n(light bleed {r.bleed_mm} mm: noted for future Z compensation; nothing to set yet)")
         return 0
 
     exposures = args.exposures or cal.exposure_series(resin.exposure_s)
@@ -474,7 +523,8 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         argv = ["slice", str(stl), "-p", args.printer, "-r", args.resin, "-o", str(out),
                 "--aa", str(args.anti_alias), *[a for kv in args.set for a in ("--set", kv)],
                 "--set", f"exposure.normal_s={e}",
-                "--set", "compensation.xy_mm=0", "--set", "compensation.elephant_foot_mm=0"]
+                "--set", "compensation.xy_mm=0", "--set", "compensation.elephant_foot_mm=0",
+                "--set", "compensation.z_bleed_mm=0"]
         code = max(code, cmd_slice(build_parser().parse_args(argv)))
     (out / "README.txt").write_text(cal.INSTRUCTIONS)
     print(f"\n{len(exposures)} calibration prints in {out}/ ({', '.join(f'{e:.1f} s' for e in exposures)}).")

@@ -163,8 +163,8 @@ def compute(square_mm: tuple[float, float] | None = None, base_mm: float | None 
     if bar_mm is not None:
         r.bleed_mm = round(bar_mm - BAR_THICKNESS, 3)
         layers = r.bleed_mm / layer_height_mm
-        notes.append(f"downward-facing surfaces grow {r.bleed_mm * 1000:.0f} µm (~{layers:.1f} layers) "
-                     "from light bleeding through")
+        notes.append(f"surfaces facing the plate grow {r.bleed_mm * 1000:.0f} µm (~{layers:.1f} layers) "
+                     f"from light bleeding through: compensation.z_bleed_mm = {max(r.bleed_mm, 0.0)}")
     r.notes = notes
     return r
 

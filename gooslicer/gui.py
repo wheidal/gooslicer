@@ -44,9 +44,25 @@ class Options:
     lift: str = "5"
     support_angle: str = "45"
     support_spacing: str = "3"
+    orient: bool = False
+    raft: bool = True
+    bracing: bool = True
+    branching: bool = False
+    xy_mm: str = ""  # compensation; blank = the resin profile's
+    elephant_foot_mm: str = ""
+    z_bleed_mm: str = ""
     overrides: str = ""  # KEY=VALUE KEY=VALUE ...
     output_dir: str = ""
     checks: bool = True
+
+
+def calibrate_argv(o: Options) -> list[str]:
+    """The `gooslicer calibrate ...` arguments: prints go to <output>/calibration."""
+    out = Path(o.output_dir.strip() or ".") / "calibration"
+    argv = ["calibrate", "-o", str(out), "-p", o.printer, "-r", o.resin]
+    for kv in shlex.split(o.overrides.replace(",", " ")):
+        argv += ["--set", kv]
+    return argv
 
 
 def options_to_argv(o: Options) -> list[str]:
@@ -68,6 +84,17 @@ def options_to_argv(o: Options) -> list[str]:
         argv += ["--supports", "--lift", o.lift.strip() or "5",
                  "--support-angle", o.support_angle.strip() or "45",
                  "--support-spacing", o.support_spacing.strip() or "3"]
+        if o.orient:
+            argv.append("--orient")
+        if not o.raft:
+            argv.append("--no-raft")
+        if not o.bracing:
+            argv.append("--no-bracing")
+        if o.branching:
+            argv.append("--branching")
+    for key, value in (("xy_mm", o.xy_mm), ("elephant_foot_mm", o.elephant_foot_mm), ("z_bleed_mm", o.z_bleed_mm)):
+        if value.strip():
+            argv += ["--set", f"compensation.{key}={value.strip()}"]
     for kv in shlex.split(o.overrides.replace(",", " ")):
         argv += ["--set", kv]
     if o.output_dir.strip():
@@ -128,7 +155,7 @@ def run(models: list[str] | None = None) -> int:
     from tkinter import filedialog, messagebox, ttk
     from PIL import Image, ImageTk
 
-    from .cli import build_parser, cmd_slice
+    from .cli import build_parser, cmd_calibrate, cmd_slice
     from .mesh import load_mesh
     from .render import render_thumbnail
 
@@ -179,6 +206,9 @@ def run(models: list[str] | None = None) -> int:
         "support_angle": tk.StringVar(value="45"), "support_spacing": tk.StringVar(value="3"),
         "overrides": tk.StringVar(), "output_dir": tk.StringVar(value=str(Path.cwd())),
         "checks": tk.BooleanVar(value=True), "layer": tk.IntVar(value=0), "zoom": tk.BooleanVar(value=True),
+        "orient": tk.BooleanVar(), "raft": tk.BooleanVar(value=True), "bracing": tk.BooleanVar(value=True),
+        "branching": tk.BooleanVar(),
+        "xy_mm": tk.StringVar(), "elephant_foot_mm": tk.StringVar(), "z_bleed_mm": tk.StringVar(),
     }
 
     sbox = ttk.LabelFrame(left, text="Settings", padding=6)
@@ -206,6 +236,18 @@ def run(models: list[str] | None = None) -> int:
     for label, key in (("lift", "lift"), ("angle", "support_angle"), ("spacing", "support_spacing")):
         ttk.Label(sf, text=label).pack(side="left", padx=(8, 2))
         ttk.Entry(sf, textvariable=v[key], width=5).pack(side="left")
+    sf2 = ttk.Frame(hbox)
+    sf2.pack(fill="x")
+    for label, key in (("Orient", "orient"), ("Raft", "raft"), ("Bracing", "bracing"), ("Branching", "branching")):
+        ttk.Checkbutton(sf2, text=label, variable=v[key]).pack(side="left", padx=(8, 0))
+
+    cbox = ttk.LabelFrame(left, text="Compensation (mm, blank = resin profile's)", padding=6)
+    cbox.pack(fill="x", pady=(8, 0))
+    cf = ttk.Frame(cbox)
+    cf.pack(fill="x")
+    for label, key in (("XY", "xy_mm"), ("elephant foot", "elephant_foot_mm"), ("light bleed", "z_bleed_mm")):
+        ttk.Label(cf, text=label).pack(side="left", padx=(4, 2))
+        ttk.Entry(cf, textvariable=v[key], width=6).pack(side="left")
 
     obox = ttk.LabelFrame(left, text="Output", padding=6)
     obox.pack(fill="x", pady=(8, 0))
@@ -219,6 +261,8 @@ def run(models: list[str] | None = None) -> int:
     act.pack(fill="x", pady=(10, 0))
     slice_btn = ttk.Button(act, text="Slice")
     slice_btn.pack(side="left")
+    cal_btn = ttk.Button(act, text="Calibration prints")
+    cal_btn.pack(side="left", padx=(4, 0))
     progress = ttk.Progressbar(act, mode="determinate", maximum=1.0)
     progress.pack(side="left", fill="x", expand=True, padx=8)
 
@@ -357,35 +401,42 @@ def run(models: list[str] | None = None) -> int:
             args = build_parser().parse_args(argv)
             args.on_progress = lambda done, total: events.put(("progress", done / total))
             with contextlib.redirect_stdout(pipe), contextlib.redirect_stderr(pipe):
-                code = cmd_slice(args)
+                code = cmd_slice(args) if args.command == "slice" else cmd_calibrate(args)
         except SystemExit:  # argparse rejected an option; its message went to the log
             code = 2
         except Exception as e:  # report anything else in the window
             events.put(("log", f"error: {e}\n"))
         events.put(("done", code))
 
-    def start_slice() -> None:
+    def current_options() -> Options:
+        return Options(
+            models=list(opts.models), printer=v["printer"].get(), resin=v["resin"].get(),
+            layer_height=v["layer_height"].get(), anti_alias=int(v["anti_alias"].get()),
+            copies=int(v["copies"].get() or 1), plate=v["plate"].get(), hollow=v["hollow"].get(),
+            wall=v["wall"].get(), supports=v["supports"].get(), lift=v["lift"].get(),
+            support_angle=v["support_angle"].get(), support_spacing=v["support_spacing"].get(),
+            overrides=v["overrides"].get(), output_dir=v["output_dir"].get(), checks=v["checks"].get(),
+            orient=v["orient"].get(), raft=v["raft"].get(), bracing=v["bracing"].get(),
+            branching=v["branching"].get(), xy_mm=v["xy_mm"].get(),
+            elephant_foot_mm=v["elephant_foot_mm"].get(), z_bleed_mm=v["z_bleed_mm"].get())
+
+    def start(make_argv) -> None:
         if state["busy"]:
             return
         try:
-            o = Options(
-                models=list(opts.models), printer=v["printer"].get(), resin=v["resin"].get(),
-                layer_height=v["layer_height"].get(), anti_alias=int(v["anti_alias"].get()),
-                copies=int(v["copies"].get() or 1), plate=v["plate"].get(), hollow=v["hollow"].get(),
-                wall=v["wall"].get(), supports=v["supports"].get(), lift=v["lift"].get(),
-                support_angle=v["support_angle"].get(), support_spacing=v["support_spacing"].get(),
-                overrides=v["overrides"].get(), output_dir=v["output_dir"].get(), checks=v["checks"].get())
-            argv = options_to_argv(o)
+            argv = make_argv(current_options())
         except ValueError as e:
             messagebox.showerror("goo slicer", str(e))
             return
         state["busy"] = True
         slice_btn.configure(state="disabled")
+        cal_btn.configure(state="disabled")
         progress["value"] = 0
         write_log("$ gooslicer " + shlex.join(argv) + "\n")
         threading.Thread(target=worker, args=(argv,), daemon=True).start()
 
-    slice_btn.configure(command=start_slice)
+    slice_btn.configure(command=lambda: start(options_to_argv))
+    cal_btn.configure(command=lambda: start(calibrate_argv))
 
     def poll() -> None:
         try:
@@ -401,6 +452,7 @@ def run(models: list[str] | None = None) -> int:
                 elif kind == "done":
                     state["busy"] = False
                     slice_btn.configure(state="normal")
+                    cal_btn.configure(state="normal")
                     progress["value"] = 1.0 if value == 0 else progress["value"]
                     write_log("done\n\n" if value == 0 else f"finished with problems (exit code {value})\n\n")
                     if state["outputs"]:

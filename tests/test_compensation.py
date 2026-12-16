@@ -131,3 +131,42 @@ def test_calibrate_command(tmp_path, capsys):
     assert main(["calibrate", "--square", "10.04", "--base", "44.2"]) == 0
     text = capsys.readouterr().out
     assert "xy_mm = -0.02" in text and "elephant_foot_mm = 0.08" in text
+
+
+def test_light_bleed_compensation(tmp_path, printer):
+    from gooslicer.compensate import z_compensate
+    # A bar on two posts: its underside (over the gap) starts 3 layers later.
+    posts = [trimesh.creation.box([2, 3, 2]) for _ in range(2)]
+    posts[0].apply_translation([-5, 0, 1]); posts[1].apply_translation([5, 0, 1])
+    bar = trimesh.creation.box([12, 3, 1]); bar.apply_translation([0, 0, 2.5])
+    m = place(trimesh.util.concatenate(posts + [bar]), printer)
+    sl = Slicer(m, printer, 0.05)
+    layers = [sl.layer(i) for i in range(sl.num_layers)]
+    def comp(i):
+        below = [layers[j] if j >= 0 else None for j in range(i - 1, i - 4, -1)]
+        return z_compensate(layers[i], below, layers[i + 1] if i + 1 < len(layers) else None)
+    first_bar = 40  # z 2.0-2.05
+    mid_col = layers[first_bar].mask.shape[1] // 2
+    for i in range(first_bar, first_bar + 3):
+        assert not comp(i).mask[:, mid_col].any()  # over the gap: dark for 3 layers
+        assert comp(i).pixel_count > 0  # above the posts: still printed
+    assert comp(first_bar + 3).mask[:, mid_col].any()
+    assert comp(len(layers) - 1).pixel_count == layers[-1].pixel_count  # last layer kept
+    # Thin feature: a 2-layer overhang keeps its last layer.
+    thin = place(trimesh.util.concatenate([box_at([2, 2, 2], [-3, 0, 1]), box_at([8, 2, 0.1], [0, 0, 2.05])]), printer)
+    sl2 = Slicer(thin, printer, 0.05)
+    l2 = [sl2.layer(i) for i in range(sl2.num_layers)]
+    last = len(l2) - 1
+    kept = z_compensate(l2[last], [l2[last - 1], l2[last - 2], l2[last - 3]], None)
+    assert kept.pixel_count == l2[last].pixel_count
+
+
+def box_at(size, at):
+    b = trimesh.creation.box(size)
+    b.apply_translation(at)
+    return b
+
+
+def test_calibrate_results_include_bleed(capsys):
+    assert main(["calibrate", "--bar", "1.15"]) == 0
+    assert "z_bleed_mm = 0.15" in capsys.readouterr().out

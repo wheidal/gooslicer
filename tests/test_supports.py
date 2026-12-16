@@ -100,3 +100,53 @@ def test_cli_supports_with_hollowing(tmp_path, printer):
     r = json.loads(report.read_text())["models"][0]
     assert code == 0, r.get("issues")
     assert r["supports"]["on_plate"] > 0 and len(r["hollow"]["drain_holes"]) == 2
+
+
+def tall_model():
+    shelf = box([30, 20, 3], [0, 0, 25])
+    post = trimesh.creation.cylinder(radius=2, height=25, sections=48)
+    post.apply_translation([-13, 0, 12.5])
+    return trimesh.util.concatenate([shelf, post])
+
+
+def test_raft_is_under_all_pillars(printer):
+    s = SupportSettings(lift_mm=8)
+    model = lift(place(tall_model(), printer), s)
+    res = generate(model, s)
+    assert res.rafts == 1
+    sl = Slicer(trimesh.util.concatenate([model, res.mesh]), printer, LH)
+    first = sl.layer(0)
+    # The raft covers every pillar's footprint, so layer 0 is one solid region.
+    import cv2
+    n, _ = cv2.connectedComponents(first.mask.view(np.uint8))
+    assert n == 2
+
+
+def test_braces_and_branches(printer):
+    s = SupportSettings(lift_mm=8)
+    model = lift(place(tall_model(), printer), s)
+    plain = generate(model, s)
+    assert plain.braces > 0 and plain.trunks == 0
+    s_branch = SupportSettings(lift_mm=8, branching=True)
+    branched = generate(model, s_branch)
+    assert branched.trunks > 0 and branched.branched >= 2 * branched.trunks
+    assert branched.mesh.volume < plain.mesh.volume  # less resin
+    combined = trimesh.util.concatenate([model, branched.mesh])
+    c = Checker(printer)
+    for layer in Slicer(combined, printer, LH):
+        c.add(layer)
+    assert [i for i in c.finish() if i.kind == "island"] == []
+
+
+def test_no_raft_no_bracing(printer):
+    s = SupportSettings(lift_mm=8, raft=False, bracing=False)
+    res = generate(lift(place(tall_model(), printer), s), s)
+    assert res.rafts == 0 and res.braces == 0 and res.on_plate > 0
+
+
+def test_load_sizing_thickens_busy_supports(printer):
+    s = SupportSettings(spacing_mm=3)
+    big = generate(lift(place(trimesh.creation.box([12, 12, 3]), printer), s), s)
+    s2 = SupportSettings(spacing_mm=3, load_sizing=False)
+    flat = generate(lift(place(trimesh.creation.box([12, 12, 3]), printer), s2), s2)
+    assert big.mesh.volume >= flat.mesh.volume

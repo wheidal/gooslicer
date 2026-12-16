@@ -66,7 +66,8 @@ gooslicer send FILE.goo           # (phase 5) Wi-Fi upload
 | `--copies N` | N copies of each model (on one plate per model, or on the shared `--plate`) |
 | `--spacing MM` | gap between models on a plate (default 3) |
 | `--threads N` | layers worked on at once (default: number of cores, at most 8) |
-| `--supports` | lift the model and add supports (`--lift`, `--support-angle`, `--support-spacing`, `--tip-diameter`, `--support-diameter`) |
+| `--supports` | lift the model and add supports (`--lift`, `--support-angle`, `--support-spacing`, `--tip-diameter`, `--support-diameter`, `--no-raft`, `--no-bracing`, `--branching`) |
+| `--orient` | with `--supports`: choose the orientation automatically |
 | `--report FILE.json` | write a machine-readable report |
 | `--strict` | exit code 2 if any check finds a problem (islands, suction cups, resin traps) |
 | `-o OUT` | output file, or a directory in batch mode |
@@ -219,7 +220,18 @@ tests/
   - Support points: on faces whose normal points down more steeply than the overhang angle (`--support-angle`, default 45° from horizontal), surface samples are grouped into `--support-spacing` cells (default 3 mm); in each cell, the lowest point of each overhang at a different height is kept. Every local low vertex is added too (where islands start). Points inside drain holes are dropped.
   - Each support: a contact tip (0.5 mm, reaching 0.3 mm into the model), a 1.2 mm pillar straight down and a 3 mm base pad on the plate. If the model is below, the support stands on the model, ending in a second tip; short gaps get a two-tip strut. Points with another underside below (overlapping shells) or less than 0.6 mm above the model are skipped and counted.
   - Results: Rook 88 on the plate, 127 on the model, no islands (the existing suction cup remains); hollowed ball with supports: no islands, no traps (also checked in UVtools).
-  - Not yet: branching or angled supports, a raft, cross-bracing for tall pillars, avoiding visible faces, editing support points by hand.
+  - **Raft** (default on; `--no-raft`): 0.8 mm under each cluster of pillars, made from the convex hull of their pads plus 1 mm, with the top edge set in by 0.6 mm so a scraper gets under it.
+  - **Bracing** (default on; `--no-bracing`): pillars taller than 8 mm get a 0.8 mm brace at 45° to their nearest neighbour every 10 mm, only where the brace stays 0.5 mm below the model.
+  - **Load sizing:** each support carries the overhang area nearest to it, and its pillar and tip get thicker (up to 1.75× and 1.5×) when that area exceeds spacing².
+  - **Branching** (`--branching`): plate supports in the same 6 mm cell share a trunk (1.4× pillar). It splits into branches leaning at most 45°, which must clear the model. On the test model: 5.96 → 5.27 ml, 143 → 45 braces, no islands.
+  - **Speed:** column queries use a 2 mm grid index of triangles.
+  - **Not yet:** avoiding visible faces, editing support points by hand.
+- **Automatic orientation (`orient.py`, `--orient`, needs `--supports`):**
+  - About 450 candidate "down" directions: the current one, the 6 axes, the normals of the 30 biggest flat faces, and a 400-point sphere.
+  - Score: overhang area (weighted by flatness) ×1, largest cross-section ×0.5, height ×0.25. Each term is divided by its best value among the candidates. Cross-sections come from voxels turned with each candidate.
+  - The 12 best and the current orientation are then sliced at 0.3 mm and checked for cups and traps. The pick is the best score among those within 2 mm³ of the least cupped volume. The current orientation is kept unless the best scores at least 10% better.
+  - Results: a cube goes onto its corner; an open box tilts so it isn't a cup; the Rook stays upright, because every tilt made cups of its windows (found by the coarse check after a first version tilted it into 29 suction cups).
+  - Printing straight on the plate isn't oriented: overhang area doesn't tell which overhangs bridge safely.
 - **Library use:** the same functions can be imported from Python, although the CLI is the only interface that's officially supported.
 
 Dependencies: `numpy`, `scipy`, `trimesh`, `networkx` (winding repair), `Pillow`, `opencv-python-headless` (fast region labelling). Python ≥ 3.11.
@@ -272,7 +284,11 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
   - Applied after hollowing and before encoding and checks.
 - **Resin `[dynamic]` (optional):** between `area_low_mm2` and `area_high_mm2`, normal and transition layers get up to `extra_wait_s` more wait before exposure and a first lift stage slowed to `lift_speed_factor` × speed. Bottom layers are unchanged. The print-time estimate includes these changes. Unconfirmed: whether the Mars 5 Ultra firmware follows per-layer lift speeds.
 - **Layer area:** every slice reports the largest layer and the largest layer-to-layer increase after the transition layers. Peel force follows the area to be released, so a sudden jump is where failures and layer shifts are most likely. This is informational only.
-- **Not yet:** Z (light-bleed) compensation, which needs a measured bleed depth and a look-ahead of a few layers; per-pixel gray exposure tests.
+- **Light bleed (`compensation.z_bleed_mm`):** with n = bleed / layer height, a pixel is left dark when it is lit, lit in the next layer, and unlit somewhere in the n layers below. Below layer 0 counts as solid (the plate). Light from the layers after it cures the resin left dark. A surface one layer from its end keeps that layer, so thin features don't vanish.
+  - Neighbouring layers come from a shared LRU cache of hollowed layers, so each is sliced about once. Rook: 17 s → 21.5 s.
+  - Checks run on the shape before any compensation. Compensation changes exposure so the print comes out as that shape, and checking the compensated layers reported 1-pixel "islands" on slopes.
+  - `gooslicer calibrate --bar T` prints the value.
+- **Not yet:** per-pixel gray exposure tests.
 
 ## 9. Phases
 
@@ -281,7 +297,7 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 3. **Daily-driver features:** resin profiles, repair, batch mode, estimates, JSON report, island/suction checks. ✅ *Done 2026-12-15. Resin profile for ELEGOO Standard Grey added (starting point from Elegoo's Rook settings, needs calibrating).*
 4. **Hollowing + drain holes.** ✅ *Done 2026-12-15, checked against UVtools. Not printed yet.*
 5. **Wi-Fi upload:** needs research into the Mars 5 Ultra's network protocol (probably Elegoo/Chitu SDCP over WebSocket, but not confirmed).
-6. **Later:** *Supports, first version, done 2026-12-15 (see §7). GUI done 2026-12-15: `gooslicer gui` (Tkinter, no extra dependencies): models, settings, hollowing and supports, slicing on a background thread with progress and log, a layer viewer for any .goo (arrow keys step layers, zoom to model), and Open in UVtools. The window builds the same argument list as the CLI, so options are checked in one place.* *Multiple models per plate done 2026-12-15 (shelf packing of bounding rectangles; a part is turned 90° if that makes it fit).* *Anti-aliasing done 2026-12-15 (not printed yet).*
+6. **Later:** *Supports, first version, done 2026-12-15 (see §7). GUI done 2026-12-15: `gooslicer gui` (Tkinter, no extra dependencies): models, settings, hollowing and supports, slicing on a background thread with progress and log, a layer viewer for any .goo (arrow keys step layers, zoom to model), and Open in UVtools. The window builds the same argument list as the CLI, so options are checked in one place.* *Multiple models per plate done 2026-12-15. Packing uses real outlines: footprints are drawn on a 0.5 mm grid at four quarter turns. Parts are placed largest first where the footprint grown by the spacing is free, at the spot that keeps the layout's bounding box smallest, starting in a corner; the layout is then centered. Three 60 mm L-shapes interlock on the 153 mm plate. 8 Rooks: 3 s.* *Window additions: Calibration prints button, compensation fields, orient/raft/bracing/branching switches.* *Anti-aliasing done 2026-12-15 (not printed yet).*
 
 ## 10. Open questions
 

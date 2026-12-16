@@ -62,3 +62,26 @@ def test_plate_slices_all_parts(printer):
     px, py = printer.pixel_size_mm
     vol = sum(l.pixel_count for l in s) * px * py * 0.05
     assert vol == pytest.approx(3 * 200, rel=0.01)
+
+
+def test_l_shapes_nest(printer):
+    # Two L shapes whose bounding boxes (60 x 60) can't sit side by side on the
+    # 77.76 mm deep plate in a 2 x 1 grid... but they interlock.
+    def ell():
+        a = trimesh.creation.box([60, 12, 5]); a.apply_translation([30, 6, 2.5])
+        b = trimesh.creation.box([12, 60, 5]); b.apply_translation([6, 30, 2.5])
+        return trimesh.boolean.union([a, b], engine="manifold")
+    out, places = arrange([ell(), ell(), ell()], ["a", "b", "c"], printer, 2.0)
+    assert len(out) == 3
+    for i in range(3):
+        for j in range(i + 1, 3):
+            # No overlap of the actual solids (check by footprint cells, finer than spacing).
+            from gooslicer.arrange import footprint
+            ai, aj = out[i], out[j]
+            lo = np.minimum(ai.bounds[0], aj.bounds[0])
+            grid = 0.25
+            def cells(m):
+                fp = footprint(m, grid)
+                r0, c0 = ((m.bounds[0][:2] - lo[:2]) / grid).round().astype(int)[::-1]
+                return {(r0 + r, c0 + c) for r, c in zip(*np.nonzero(fp))}
+            assert len(cells(ai) & cells(aj)) < 50  # only the 1-cell margins of the footprints may touch
