@@ -3,8 +3,9 @@
 [![tests](https://github.com/wheidal/gooslicer/actions/workflows/tests.yml/badge.svg)](https://github.com/wheidal/gooslicer/actions/workflows/tests.yml)
 
 A slicer for MSLA resin printers, starting with the Elegoo Mars 5 Ultra: a command
-line and a window. See [SPEC.md](SPEC.md) for the design and roadmap, and
-[docs/FIRST_PRINT.md](docs/FIRST_PRINT.md) before your first print.
+line and a window. The [user guide](docs/GUIDE.md) walks through the window, with
+pictures; read [docs/FIRST_PRINT.md](docs/FIRST_PRINT.md) before your first print, and
+[SPEC.md](SPEC.md) for the design and roadmap.
 
 **Status:** slicing, `.goo` output, checks, hollowing, supports, orientation,
 calibration and compensation are done; nothing has been printed yet. Until the first
@@ -49,6 +50,7 @@ gooslicer log                                      # prints sent to the stick, r
 gooslicer log result last good --temp 21           # record how the last print went
 gooslicer calibrate                                # test prints at 5 exposures + what to measure
 gooslicer calibrate --square 10.06 --base 44.2      # measurements -> [compensation] settings
+gooslicer calibrate --test-plate                   # pegs, support necks, lattice, text: which guesses work
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5
 gooslicer slice model.stl --aa 4                   # anti-aliasing: smoother surfaces
 gooslicer slice model.stl --strict                 # exit code 2 if a check finds a problem

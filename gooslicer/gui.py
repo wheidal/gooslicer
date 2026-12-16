@@ -844,7 +844,9 @@ def run(models: list[str] | None = None) -> int:
         win.transient(root)
         frm = ttk.Frame(win, padding=10)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text=f"From {path}", foreground="gray").grid(row=0, column=0, columnspan=2, sticky="w")
+        builtin = path.is_relative_to(Path(__file__).parent)
+        where = "the built-in profile" if builtin else str(path)
+        ttk.Label(frm, text=f"From {where}", foreground="gray").grid(row=0, column=0, columnspan=2, sticky="w")
         fields = {}
         for n, (section, key, label, _) in enumerate(RESIN_FIELDS, 1):
             ttk.Label(frm, text=label).grid(row=n, column=0, sticky="w", pady=1)
@@ -852,7 +854,6 @@ def run(models: list[str] | None = None) -> int:
             ttk.Entry(frm, textvariable=var, width=28 if key == "name" else 10).grid(row=n, column=1, sticky="w")
             fields[(section, key)] = var
         n = len(RESIN_FIELDS) + 1
-        builtin = "profiles" in path.parts and path.is_relative_to(Path(__file__).parent)
         ttk.Label(frm, text="Save as (file name)").grid(row=n, column=0, sticky="w", pady=(8, 0))
         name_var = tk.StringVar(value=base)
         ttk.Entry(frm, textvariable=name_var, width=28).grid(row=n, column=1, sticky="w", pady=(8, 0))

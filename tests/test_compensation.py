@@ -191,3 +191,12 @@ def test_shrinkage_scales_the_model(tmp_path):
                  "--set", "compensation.shrink_xy_percent=1", "--set", "compensation.shrink_z_percent=2"]) == 0
     x, y, z = json.loads(rep.read_text())["models"][0]["size_mm"]
     assert abs(x - 20 / 0.99) < 1e-3 and abs(z - 10 / 0.98) < 1e-3
+
+
+def test_feature_test_plate(tmp_path, capsys):
+    from gooslicer.cli import main
+    out = tmp_path / "cal"
+    assert main(["calibrate", "--test-plate", "-o", str(out)]) == 0
+    assert (out / "test-plate.goo").is_file() and (out / "README-test-plate.txt").is_file()
+    text = capsys.readouterr().out
+    assert "check" not in text and "warning" not in text  # no problems found, no watertight warning

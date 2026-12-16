@@ -41,6 +41,13 @@ camera), the printer's manual wins.
    sharp and the label reads clearly. Put it in the resin profile as `exposure.normal_s`.
 5. Later, with calipers: `gooslicer calibrate --square … --base … --bar …` gives
    the compensation settings.
+6. Then the **feature test plate**: `gooslicer calibrate --test-plate` (about 30
+   minutes, 6 ml) tests the values gooslicer had to guess: how loose the split
+   pieces' pegs should be, how narrow the support tips, the thinnest lattice strut
+   and the smallest readable text. Follow `calibration/README-test-plate.txt` and
+   record what you found with `gooslicer log result last good --note "..."`.
+
+   ![The test plate](images/test_plate.png)
 
 ## After each print
 

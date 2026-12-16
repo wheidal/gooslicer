@@ -175,6 +175,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="measured size of the 10 mm square (mm)")
     c.add_argument("--base", type=float, metavar="MM", help="measured length of the 44 mm base at its bottom edge")
     c.add_argument("--bar", type=float, metavar="MM", help="measured thickness of the 1 mm bridge bar")
+    c.add_argument("--test-plate", action="store_true",
+                   help="make the feature test plate instead (peg fit, support necks, lattice struts, "
+                        "text size), with the profile's exposure")
     c.add_argument("--base-top", type=float, metavar="MM",
                    help="measured length of the 44 mm base near its top edge (with --square: shrinkage)")
     c.add_argument("--height", type=float, metavar="MM",
@@ -277,7 +280,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     volume_ml = volume_mm3 / 1000
     resin_use = resin_breakdown(volume_ml, job, resin)
     warnings = []
-    if not model_only.is_watertight:
+    if not model_only.is_watertight and not getattr(args, "composite", False):
         warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview "
                         "(--remesh rebuilds it closed)")
     if empty_layers:
@@ -617,6 +620,24 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
         if lines:
             print("\nAdd to the resin profile:\n\n[compensation]\n" + "\n".join(lines))
         return 0
+
+    if args.test_plate:
+        from .testplate import README, test_plate
+        printer = load_printer(args.printer)
+        out = args.output
+        out.mkdir(parents=True, exist_ok=True)
+        plate, placements = test_plate(printer)
+        stl = out / "test-plate.stl"
+        plate.export(stl)
+        argv = ["slice", str(stl), "-p", args.printer, "-r", args.resin, "-o", str(out / "test-plate.goo"),
+                "--aa", str(args.anti_alias), "--no-repair", *[a for kv in args.set for a in ("--set", kv)]]
+        plate_args = build_parser().parse_args(argv)
+        plate_args.composite = True  # overlapping parts on purpose: no "not watertight" warning
+        code = cmd_slice(plate_args)
+        (out / "README-test-plate.txt").write_text(README)
+        print(f"\nThe test plate: {out / 'test-plate.goo'} ({', '.join(p.name for p in placements)}).")
+        print(f"What to look at: {out / 'README-test-plate.txt'}")
+        return code
 
     exposures = args.exposures or cal.exposure_series(resin.exposure_s)
     out = args.output
