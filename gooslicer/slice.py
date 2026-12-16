@@ -17,35 +17,52 @@ import numpy as np
 import trimesh
 
 from .config import Printer
-from .raster import rasterize
+from .raster import rasterize, rasterize_aa
 
 
 @dataclass
 class Layer:
     index: int
     z: float  # cutting height, mm
-    mask: np.ndarray  # bool, cropped to the lit area
+    mask: np.ndarray  # bool, cropped to the lit area (with anti-aliasing: pixels at least half covered)
     row0: int  # position of mask[0, 0] on the LCD
     col0: int
+    gray: np.ndarray | None = None  # uint8, same shape as mask; only with anti-aliasing
 
     @property
     def pixel_count(self) -> int:
         return int(np.count_nonzero(self.mask))
 
+    @property
+    def lit_pixels(self) -> float:
+        """Exposed area in whole pixels: gray pixels count by how bright they are."""
+        if self.gray is None:
+            return float(self.pixel_count)
+        return float(self.gray.sum(dtype=np.uint64)) / 255
+
+    def image(self) -> np.ndarray:
+        """The cropped layer as uint8 (0-255)."""
+        if self.gray is not None:
+            return self.gray
+        return self.mask.astype(np.uint8) * 255
+
     def full_image(self, printer: Printer) -> np.ndarray:
-        """The whole LCD frame as uint8 (0 or 255)."""
+        """The whole LCD frame as uint8."""
         img = np.zeros((printer.height, printer.width), dtype=np.uint8)
         h, w = self.mask.shape
-        img[self.row0 : self.row0 + h, self.col0 : self.col0 + w][self.mask] = 255
+        img[self.row0 : self.row0 + h, self.col0 : self.col0 + w] = self.image()
         return img
 
 
 class Slicer:
-    def __init__(self, mesh: trimesh.Trimesh, printer: Printer, layer_height: float):
+    def __init__(self, mesh: trimesh.Trimesh, printer: Printer, layer_height: float, antialias: int = 1):
         if layer_height <= 0:
             raise ValueError("layer height must be positive")
+        if antialias not in (1, 2, 4, 8):
+            raise ValueError("anti-aliasing must be 1, 2, 4 or 8")
         self.printer = printer
         self.layer_height = layer_height
+        self.antialias = antialias
 
         tris = np.asarray(mesh.triangles, dtype=np.float64)
         z = tris[:, :, 2]
@@ -101,6 +118,9 @@ class Slicer:
 
     def layer(self, index: int) -> Layer:
         z = self.layer_z(index)
+        if self.antialias > 1:
+            gray, row0, col0 = rasterize_aa(self.segments(z), self.printer, self.antialias)
+            return Layer(index=index, z=z, mask=gray >= 128, row0=row0, col0=col0, gray=gray)
         mask, row0, col0 = rasterize(self.segments(z), self.printer)
         return Layer(index=index, z=z, mask=mask, row0=row0, col0=col0)
 

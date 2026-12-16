@@ -32,6 +32,7 @@ gooslicer slice model.stl -o out/ --rotate 0,0,30 --preview out/prev --preview-l
 gooslicer slice parts/*.stl -o out/ --report out/report.json   # batch: one .goo per model
 gooslicer slice bust.stl --hollow 2                # 2 mm walls, two automatic drain holes
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5
+gooslicer slice model.stl --aa 4                   # anti-aliasing: smoother surfaces
 gooslicer slice model.stl --strict                 # exit code 2 if a check finds a problem
 gooslicer info model.goo --check                   # header summary; decode and verify every layer
 gooslicer info model.goo --export pngs/ --layers 0,500

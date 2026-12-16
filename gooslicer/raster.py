@@ -61,3 +61,76 @@ def rasterize(segs: np.ndarray, printer: Printer) -> tuple[np.ndarray, int, int]
     wind = np.cumsum(diff.reshape(nrows, ncols), axis=1, dtype=np.int16)
     mask = wind[:, :-1] != 0
     return mask, rmin, cmin
+
+
+def rasterize_aa(segs: np.ndarray, printer: Printer, ss: int) -> tuple[np.ndarray, int, int]:
+    """Anti-aliased fill: (gray uint8, row0, col0), gray = 255 x the fraction of each pixel covered.
+
+    Vertically, each pixel row is sampled on ss sub-rows. Along each sub-row the
+    covered spans (nonzero winding, as in rasterize()) are found from the sorted
+    crossings, and each span's coverage of the pixels it touches is worked out
+    exactly, fractions at the ends included. No high-resolution image is built.
+    """
+    empty = (np.zeros((0, 0), dtype=np.uint8), 0, 0)
+    if len(segs) == 0:
+        return empty
+    W, H = printer.resolution
+    px, py = printer.pixel_size_mm
+    Hh = H * ss
+    u = segs[:, :, 0] / px + W / 2  # columns, in pixels
+    v = (H / 2 - segs[:, :, 1] / py) * ss  # sub-rows
+    u0, u1, v0, v1 = u[:, 0], u[:, 1], v[:, 0], v[:, 1]
+
+    winding = np.where(v1 > v0, 1, -1).astype(np.int32)
+    vmin, vmax = np.minimum(v0, v1), np.maximum(v0, v1)
+    r_start = np.clip(np.ceil(vmin - 0.5), 0, Hh).astype(np.int64)
+    r_end = np.clip(np.ceil(vmax - 0.5), 0, Hh).astype(np.int64)
+    counts = r_end - r_start
+    keep = counts > 0
+    if not keep.any():
+        return empty
+    seg_ids = np.flatnonzero(keep)
+    counts = counts[keep]
+    seg = np.repeat(seg_ids, counts)
+    offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
+    rows = np.repeat(r_start[keep], counts) + offsets
+    t = (rows + 0.5 - v0[seg]) / (v1[seg] - v0[seg])
+    x = np.clip(u0[seg] + t * (u1[seg] - u0[seg]), 0, W)
+    w = winding[seg]
+
+    # Sort crossings along each sub-row; running winding number within the row.
+    order = np.lexsort((x, rows))
+    rows, x, w = rows[order], x[order], w[order]
+    run = np.cumsum(w)
+    first = np.r_[True, rows[1:] != rows[:-1]]
+    row_base = np.maximum.accumulate(np.where(first, np.arange(len(rows)), 0))
+    before = np.where(first, 0, run - w)  # winding just before this crossing
+    before -= np.where(first, 0, (run - w)[row_base])
+    after = run - (run - w)[row_base]
+    after = np.where(first, w, after)
+    starts = (before == 0) & (after != 0)
+    ends = (before != 0) & (after == 0)
+    ev = starts | ends
+    if not ev.any():
+        return empty
+    ex, er = x[ev], rows[ev] // ss
+    sign = np.where(starts[ev], 1.0, -1.0)
+
+    r0, r1 = int(er.min()), int(er.max()) + 1
+    c0 = int(np.floor(ex.min()))
+    c1 = min(W, int(np.floor(ex.max())) + 1)
+    if c1 <= c0:
+        return empty
+    ncols = c1 - c0
+    fx = np.floor(ex)
+    frac = ex - fx
+    col = (fx - c0).astype(np.int64)
+    width = ncols + 2
+    flat = (er - r0) * width + col
+    # A span edge at x covers clip(j + 1 - x, 0, 1) of pixel j: (1 - frac) of its
+    # own pixel and all of the ones after it.
+    diff = np.bincount(np.r_[flat, flat + 1], weights=np.r_[sign * (1 - frac), sign * frac],
+                       minlength=(r1 - r0) * width)
+    cover = np.cumsum(diff.reshape(r1 - r0, width), axis=1)[:, :ncols] / ss
+    gray = np.clip(np.rint(cover * 255), 0, 255).astype(np.uint8)
+    return gray, r0, c0

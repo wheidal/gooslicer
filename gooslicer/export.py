@@ -26,7 +26,7 @@ def lcd_image(layer: Layer, printer: Printer) -> np.ndarray:
 
 def encode_layer(layer: Layer, printer: Printer) -> bytes:
     """GOO image data for a layer, encoded straight from its cropped mask."""
-    region = layer.mask.astype(np.uint8) * 255
+    region = layer.image()
     h, w = region.shape
     row0, col0 = layer.row0, layer.col0
     if printer.mirror_x:
@@ -59,7 +59,7 @@ def layer_definition(z_top_mm: float, ls: LayerSettings) -> dict[str, Any]:
 
 
 def header_fields(printer: Printer, resin: Resin, layer_height: float, num_layers: int,
-                  print_time_s: float, volume_mm3: float) -> dict[str, Any]:
+                  print_time_s: float, volume_mm3: float, antialias: int = 1) -> dict[str, Any]:
     r, w = resin, resin.wait
     volume_ml = volume_mm3 / 1000
     return {
@@ -70,7 +70,7 @@ def header_fields(printer: Printer, resin: Resin, layer_height: float, num_layer
         "printer_name": printer.goo_printer_name,
         "printer_type": printer.goo_printer_name,
         "profile_name": r.name,
-        "anti_aliasing_level": 0,
+        "anti_aliasing_level": antialias if antialias > 1 else 0,
         "grey_level": 0,
         "blur_level": 0,
         "total_layers": num_layers,

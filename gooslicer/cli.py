@@ -67,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="override a resin setting, e.g. exposure.normal_s=2.4 (repeatable)")
     s.add_argument("--layer-height", type=float, metavar="MM")
+    s.add_argument("--anti-alias", "--aa", type=int, choices=(1, 2, 4, 8), default=1, metavar="N",
+                   help="anti-aliasing: N x N sub-pixels per pixel give gray edge pixels (1 = off, 2, 4, 8)")
     s.add_argument("--rotate", type=lambda t: _floats(t, (3,), "--rotate"), default=(0.0, 0.0, 0.0),
                    metavar="X,Y,Z", help="rotation in degrees, applied X then Y then Z")
     s.add_argument("--scale", type=_scale, default=(1.0, 1.0, 1.0), metavar="F|X,Y,Z")
@@ -147,7 +149,7 @@ def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir
         hollowing = hollow(mesh, printer, args.hollow, args.drain_holes, args.drain_diameter, args.hollow_voxel)
         result["hollow"] = hollowing.summary() if hollowing else None
 
-    slicer = Slicer(mesh, printer, lh)
+    slicer = Slicer(mesh, printer, lh, antialias=args.anti_alias)
     n = slicer.num_layers
     full_png = set(parse_layer_spec(args.preview_layers, n)) if preview_dir and args.preview_layers else set()
     sheet = sheet_idx = None
@@ -159,15 +161,14 @@ def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir
     checker = None if args.no_checks else Checker(printer)
 
     writer = None if args.no_goo else goo.GooWriter(output_path(model, args))
-    lit = 0
+    lit = 0.0
     empty_layers = 0
     with writer if writer else _NullContext():
         for layer in slicer:
             if hollowing:
                 layer = hollowing.apply(layer, printer)
-            count = layer.pixel_count
-            lit += count
-            empty_layers += count == 0
+            lit += layer.lit_pixels
+            empty_layers += layer.pixel_count == 0
             if writer:
                 z_top = (layer.index + 1) * lh
                 writer.add_encoded_layer(layer_definition(z_top, layer_settings(layer.index, resin)),
@@ -187,7 +188,7 @@ def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir
         volume_mm3 = lit * px * py * lh
         seconds = print_time_s(n, resin, printer)
         if writer:
-            fields = header_fields(printer, resin, lh, n, seconds, volume_mm3)
+            fields = header_fields(printer, resin, lh, n, seconds, volume_mm3, args.anti_alias)
             big = render_thumbnail(mesh, goo.BIG_PREVIEW)
             small = np.asarray(Image.fromarray(big).resize(goo.SMALL_PREVIEW, Image.Resampling.LANCZOS))
             writer.finish(fields, small, big)

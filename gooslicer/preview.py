@@ -67,8 +67,8 @@ class ContactSheet:
         rr0, cc0 = max(layer.row0, self.r0), max(layer.col0, self.c0)
         rr1, cc1 = min(layer.row0 + h, self.r1), min(layer.col0 + w, self.c1)
         if rr1 > rr0 and cc1 > cc0:
-            sub = layer.mask[rr0 - layer.row0 : rr1 - layer.row0, cc0 - layer.col0 : cc1 - layer.col0]
-            crop[rr0 - self.r0 : rr1 - self.r0, cc0 - self.c0 : cc1 - self.c0][sub] = 255
+            sub = layer.image()[rr0 - layer.row0 : rr1 - layer.row0, cc0 - layer.col0 : cc1 - layer.col0]
+            crop[rr0 - self.r0 : rr1 - self.r0, cc0 - self.c0 : cc1 - self.c0] = sub
         img = Image.fromarray(crop, mode="L")
         img.thumbnail((self.thumb_px, self.thumb_px), Image.Resampling.BOX)
         self.thumbs.append((layer.index, img))

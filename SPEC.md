@@ -15,7 +15,6 @@ A command-line slicer for MSLA resin printers. It targets the Elegoo Mars 5 Ultr
 ### Non-goals (v1)
 - Generating supports (planned for a later phase; see §10, and the design must leave room for it).
 - GUI or 3D viewer (CLI first; a GUI may come later).
-- Anti-aliasing (designed for, not implemented in v1).
 - Windows / macOS.
 - OBJ / 3MF input.
 - Laying out several models on one plate.
@@ -51,6 +50,7 @@ gooslicer send FILE.goo           # (phase 5) Wi-Fi upload
 | `-r, --resin NAME` | resin profile (exposure, lifts, layer height) |
 | `--set KEY=VALUE` | override any profile value, e.g. `--set exposure.normal_s=2.4` |
 | `--layer-height MM` | shortcut override |
+| `--aa N` / `--anti-alias N` | anti-aliasing: 1 (off), 2, 4 or 8 sub-rows per pixel; gray edge pixels |
 | `--rotate X,Y,Z` | rotation in degrees, applied in X, Y, Z order |
 | `--scale F` or `--scale X,Y,Z` | uniform or per-axis scale |
 | `--move X,Y` | model center relative to plate center (default: centered); Z is always dropped to the plate |
@@ -151,7 +151,7 @@ load → repair → transform → place → [hollow + drain holes] → slice →
 
 ### 5.6 Rasterize
 - Fill the polygons at LCD resolution with the nonzero winding rule, using a scanline fill in numpy (scanlines through pixel centers).
-- Output per layer: a `uint8` mask of 0/255. v1 is binary. The interface should allow gray levels so anti-aliasing (supersampling) can be added later.
+- Output per layer: a bool mask (pixel center inside). With anti-aliasing (`--aa 2/4/8`) also a gray image: each pixel row is sampled on N sub-rows, and along each sub-row the covered spans' coverage of each pixel is computed **exactly** (fractional ends included), so no high-resolution image is built. Gray = 255 × covered fraction. The checks use "at least half covered"; volume, encoding, previews and hollowing use the gray values. About 24 ms per layer at 4× and 8× (Rook: 52 s with checks at 4×, file 2.4× larger). UVtools reads the files (anti-aliasing level, gray scale). Without `--aa` the output is unchanged, byte for byte.
 - Layers are worked on one at a time and the whole layer stack is never kept in memory. A full stack can be over 100 GB, since one layer is about 36.8 MB.
 - Map mm to pixels with the printer's pixel size and mirroring settings.
 
@@ -238,7 +238,7 @@ Measured on the Rook (1000 layers, 236k triangles): about 19 s without checks, 3
 3. **Daily-driver features:** resin profiles, repair, batch mode, estimates, JSON report, island/suction checks. ✅ *Done 2026-12-15. Resin profile for ELEGOO Standard Grey added (starting point from Elegoo's Rook settings, needs calibrating).*
 4. **Hollowing + drain holes.** ✅ *Done 2026-12-15, checked against UVtools. Not printed yet.*
 5. **Wi-Fi upload:** needs research into the Mars 5 Ultra's network protocol (probably Elegoo/Chitu SDCP over WebSocket, but not confirmed).
-6. **Later:** supports, anti-aliasing, multiple models per plate, GUI.
+6. **Later:** supports, multiple models per plate, GUI. *Anti-aliasing done 2026-12-15 (not printed yet).*
 
 ## 10. Open questions
 

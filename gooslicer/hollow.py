@@ -71,7 +71,7 @@ class Hollowing:
         px, py = printer.pixel_size_mm
         xs = (np.arange(layer.col0, layer.col0 + w) + 0.5 - W / 2) * px
         ys = (H / 2 - np.arange(layer.row0, layer.row0 + h) - 0.5) * py
-        out = mask.copy()
+        remove = np.zeros_like(mask)
 
         k = math.floor(layer.z / self.pitch)
         if 0 <= k < self.cavity.shape[0]:
@@ -82,12 +82,14 @@ class Hollowing:
                 okc = (vc >= 0) & (vc < plane.shape[1])
                 okr = (vr >= 0) & (vr < plane.shape[0])
                 sub = plane[np.ix_(np.clip(vr, 0, plane.shape[0] - 1), np.clip(vc, 0, plane.shape[1] - 1))]
-                sub &= okr[:, None] & okc[None, :]
-                out &= ~sub
+                remove |= sub & okr[:, None] & okc[None, :]
 
         for hole in self.holes:
-            _cut_hole(out, hole, xs, ys, layer.z)
-        return Layer(layer.index, layer.z, out, layer.row0, layer.col0)
+            _mark_hole(remove, hole, xs, ys, layer.z)
+        if not remove.any():
+            return layer
+        gray = None if layer.gray is None else np.where(remove, 0, layer.gray).astype(np.uint8)
+        return Layer(layer.index, layer.z, mask & ~remove, layer.row0, layer.col0, gray)
 
     def summary(self) -> dict:
         return {
@@ -99,7 +101,8 @@ class Hollowing:
         }
 
 
-def _cut_hole(mask: np.ndarray, hole: DrainHole, xs: np.ndarray, ys: np.ndarray, z: float) -> None:
+def _mark_hole(remove: np.ndarray, hole: DrainHole, xs: np.ndarray, ys: np.ndarray, z: float) -> None:
+    """Mark the pixels of this layer that lie inside the hole's cylinder."""
     a, b, r = hole.start, hole.end, hole.radius
     if z < min(a[2], b[2]) - r or z > max(a[2], b[2]) + r:
         return
@@ -114,8 +117,7 @@ def _cut_hole(mask: np.ndarray, hole: DrainHole, xs: np.ndarray, ys: np.ndarray,
     u = b - a
     t = np.clip((d @ u) / float(u @ u), 0.0, 1.0)
     dist2 = ((d - t[..., None] * u) ** 2).sum(axis=-1)
-    region = mask[ri[0] : ri[-1] + 1, ci[0] : ci[-1] + 1]
-    region &= ~(dist2 <= r * r)
+    remove[ri[0] : ri[-1] + 1, ci[0] : ci[-1] + 1] |= dist2 <= r * r
 
 
 def _voxelize(mesh: trimesh.Trimesh, printer: Printer, pitch: float):
