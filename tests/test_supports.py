@@ -186,3 +186,57 @@ def test_edits_file_and_frame_check(tmp_path, printer):
     # Other settings than the edits were made with: refused.
     assert main(["slice", str(stl), "--supports", "--lift", "7", "--no-goo", "--no-checks",
                  "--support-edits", str(tmp_path / "e.json")]) == 1
+
+
+def _ridge():
+    """A wedge pointing down: steep sides and a horizontal bottom edge, which the
+    automatic points (overhangs and single low vertices) don't catch."""
+    m = trimesh.Trimesh([[-5, -3, 0], [5, -3, 0], [-5, 0, -6], [5, 0, -6], [-5, 3, 0], [5, 3, 0]],
+                        [[0, 2, 1], [1, 2, 3], [2, 4, 3], [3, 4, 5], [0, 1, 4], [1, 5, 4], [0, 4, 2], [1, 3, 5]])
+    m.fix_normals()
+    return m
+
+
+def test_islands_get_supports(tmp_path):
+    import json
+    from gooslicer.cli import main
+    stl, rep = tmp_path / "ridge.stl", tmp_path / "r.json"
+    _ridge().export(stl)
+    assert main(["slice", str(stl), "--supports", "--no-goo", "--report", str(rep)]) == 0
+    r = json.loads(rep.read_text())["models"][0]
+    assert r["supports"]["for_islands"] >= 3  # one about every 3 mm along the 10 mm edge
+    assert not [i for i in r["issues"] if i["kind"] == "island"]
+    assert main(["slice", str(stl), "--supports", "--keep-islands", "--no-goo", "--report", str(rep)]) == 0
+    r = json.loads(rep.read_text())["models"][0]
+    assert "for_islands" not in r["supports"]
+    island = [i for i in r["issues"] if i["kind"] == "island"]
+    assert len(island) == 1 and len(island[0]["points"]) >= 3
+
+
+def test_issue_pictures_and_resin_detail(tmp_path):
+    import json
+    from gooslicer.cli import main
+    stl, rep = tmp_path / "ridge.stl", tmp_path / "r.json"
+    _ridge().export(stl)
+    assert main(["slice", str(stl), "--supports", "--keep-islands", "--no-goo", "--report", str(rep),
+                 "--preview", str(tmp_path / "prev")]) == 0
+    r = json.loads(rep.read_text())["models"][0]
+    pics = list((tmp_path / "prev" / "issues").glob("*.png"))
+    assert len(pics) == 1 and "island" in pics[0].name and r["issue_pictures"]
+    assert main(["slice", str(stl), "--supports", "--no-goo", "--report", str(rep)]) == 0
+    r = json.loads(rep.read_text())["models"][0]
+    use = r["resin"]
+    assert "cost" not in r and use["bottle_percent"] > 0
+    assert abs(use["model_ml"] + use["supports_ml"] - use["total_ml"]) < 0.002
+    assert abs(use["model_ml"] - 0.18) < 0.01  # 10 x 6 x 6 / 2 mm³
+
+
+def test_large_area_jump_warning(tmp_path):
+    import json
+    from gooslicer.cli import main
+    shelf = trimesh.util.concatenate([trimesh.creation.box([4, 4, 10]).apply_translation([0, 0, 5]),
+                                      trimesh.creation.box([40, 40, 2]).apply_translation([0, 0, 10])])
+    shelf.export(tmp_path / "shelf.stl")
+    rep = tmp_path / "r.json"
+    assert main(["slice", str(tmp_path / "shelf.stl"), "--no-goo", "--no-checks", "--report", str(rep)]) == 0
+    assert any("peels hard" in w for w in json.loads(rep.read_text())["models"][0]["warnings"])

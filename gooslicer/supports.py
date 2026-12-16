@@ -249,6 +249,22 @@ class _Support:
 REMOVE_RADIUS_MM = 1.5  # a removed point takes away automatic points this close
 
 
+def island_points(model: trimesh.Trimesh, islands, layer_height: float) -> list[list[float]]:
+    """Support points for islands the layer checks found: where the model's
+    underside is at each island point. Points that aren't on a downward-facing
+    surface of the model (an island in the supports themselves) are left out."""
+    cols = Columns(model)
+    out = []
+    for issue in islands:
+        z_top = (issue.layer + 1) * layer_height
+        for x, y in issue.points or [(issue.x_mm, issue.y_mm)]:
+            zs, nz = cols.column(x, y)
+            ok = (nz < 0) & (zs <= z_top + 1e-6) & (zs >= issue.layer * layer_height - 2 * layer_height)
+            if ok.any():
+                out.append([float(x), float(y), float(zs[ok].min())])
+    return out
+
+
 def generate(model: trimesh.Trimesh, s: SupportSettings, avoid=None,
              added=(), removed=()) -> SupportResult:
     """Supports for a model that has already been lifted (its lowest point at s.lift_mm).

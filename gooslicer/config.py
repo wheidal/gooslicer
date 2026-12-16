@@ -146,8 +146,9 @@ class Resin:
     bottom_retract: Stages
     wait: dict[str, float]  # before_lift_s, after_lift_s, after_retract_s (+ bottom_ variants)
     density_g_ml: float
-    price_per_liter: float
+    price_per_liter: float  # only written into the print file's header (0 = not shown)
     price_unit: str
+    bottle_g: float  # bottle size, for "x % of a bottle" (0 = not shown)
     data: dict[str, Any]  # the full profile as loaded
     xy_offset_mm: float = 0.0  # grow (+) or shrink (-) every layer's outline
     elephant_foot_mm: float = 0.0  # extra shrink of the bottom layers
@@ -228,7 +229,10 @@ def _stages(d: dict, prefix: str, which: str, path: Path) -> Stages:
 
 
 def load_resin(name: str, overrides: list[str] | None = None) -> Resin:
-    path = _find("resins", name)
+    return resin_from_file(_find("resins", name), name, overrides)
+
+
+def resin_from_file(path: Path, name: str, overrides: list[str] | None = None) -> Resin:
     d = apply_overrides(_load_toml(path), overrides or [])
     return Resin(
         key=name,
@@ -250,6 +254,7 @@ def load_resin(name: str, overrides: list[str] | None = None) -> Resin:
         density_g_ml=_num(d, "density_g_ml", path, 0.1, 10, 1.1),
         price_per_liter=_num(d, "price_per_liter", path, 0, 100000, 0.0),
         price_unit=str(d.get("price_unit", "$/L")),
+        bottle_g=_num(d, "bottle_g", path, 0, 1e6, 0.0),
         data=d,
         xy_offset_mm=_num(d, "compensation.xy_mm", path, -0.5, 0.5, 0.0),
         elephant_foot_mm=_num(d, "compensation.elephant_foot_mm", path, 0.0, 1.0, 0.0),

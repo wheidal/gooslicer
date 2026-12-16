@@ -18,7 +18,7 @@ it connects to the empty space around the model in some layer, above or below.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import cv2
 import numpy as np
@@ -41,6 +41,8 @@ MIN_CAVITY_LAYERS = 3
 # Islands smaller than this (about 30 pixels, 0.1 x 0.1 mm) are ignored: isolated
 # stair-step pixels on sloping edges, depending on where the model sits on the pixel grid.
 MIN_ISLAND_AREA_MM2 = 0.01
+# Islands get one candidate support point per cell of this size (at least one).
+ISLAND_GRID_MM = 3.0
 
 
 @dataclass
@@ -51,13 +53,20 @@ class Issue:
     area_mm2: float  # island area / largest cavity cross-section
     x_mm: float  # plate coordinates (origin at plate center), before mirroring
     y_mm: float
+    # Islands: (x, y) points inside the island where a support could hold it,
+    # about one per ISLAND_GRID_MM square (the centre of mass may be outside a
+    # ring- or L-shaped island).
+    points: list = field(default_factory=list)
+    peak_layer: int | None = None  # cavities: the layer with the largest cross-section (where x, y are)
 
     def describe(self) -> str:
         where = f"layer {self.layer}" if self.last_layer == self.layer else f"layers {self.layer}-{self.last_layer}"
         return f"{self.kind.replace('_', ' ')} at {where}, {self.area_mm2:.2f} mm², x={self.x_mm:.1f} y={self.y_mm:.1f} mm"
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d["points"] = [[round(x, 3), round(y, 3)] for x, y in self.points]
+        return d
 
 
 class _Cavities:
@@ -215,7 +224,8 @@ class Checker:
                 continue
             kind = "suction_cup" if self.uf.vented[root] else "resin_trap"
             x, y = self._xy(biggest.row, biggest.col)
-            cavities.append(Issue(kind, min(r.layer for r in recs), max(r.layer for r in recs), area, x, y))
+            cavities.append(Issue(kind, min(r.layer for r in recs), max(r.layer for r in recs), area, x, y,
+                                  peak_layer=biggest.layer))
         return sorted(self.islands + cavities, key=lambda i: (i.layer, i.kind))
 
     # -- islands
@@ -235,7 +245,26 @@ class Checker:
                 continue
             r, c = a.solid_center[i]
             x, y = self._xy(layer.row0 + r, layer.col0 + c)
-            self.islands.append(Issue("island", layer.index, layer.index, area, x, y))
+            rows, cols = np.nonzero(a.solid == i)
+            pts = [self._xy(layer.row0 + pr, layer.col0 + pc) for pr, pc in self._grid_points(rows, cols, r, c)]
+            self.islands.append(Issue("island", layer.index, layer.index, area, x, y, pts))
+
+    def _grid_points(self, rows: np.ndarray, cols: np.ndarray, r: float, c: float) -> list[tuple[int, int]]:
+        """One pixel of the island per grid cell: the one nearest the middle of the
+        island's pixels in that cell. A single cell gives the pixel nearest the centroid."""
+        px, py = self.printer.pixel_size_mm
+        gr, gc = max(1, round(ISLAND_GRID_MM / py)), max(1, round(ISLAND_GRID_MM / px))
+        cell = (rows // gr) * 1_000_003 + cols // gc
+        keys, inv = np.unique(cell, return_inverse=True)
+        if len(keys) == 1:
+            k = int(np.argmin((rows - r) ** 2 + (cols - c) ** 2))
+            return [(int(rows[k]), int(cols[k]))]
+        n = np.bincount(inv)
+        mr, mc = np.bincount(inv, rows) / n, np.bincount(inv, cols) / n
+        d = (rows - mr[inv]) ** 2 + (cols - mc[inv]) ** 2
+        order = np.lexsort((d, inv))
+        first = order[np.r_[0, np.flatnonzero(np.diff(inv[order])) + 1]]
+        return [(int(rows[k]), int(cols[k])) for k in first]
 
     def _link(self, index: int, cur: _Snapshot, prev: _Snapshot | None) -> None:
         if prev is not None and (cur.count or prev.count):

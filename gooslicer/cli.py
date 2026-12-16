@@ -100,6 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-bracing", action="store_true", help="no diagonal braces between tall supports")
     s.add_argument("--branching", action="store_true",
                    help="nearby supports share a trunk (less resin, fewer marks on the plate)")
+    s.add_argument("--keep-islands", action="store_true",
+                   help="with --supports: only report islands the checks find, don't add supports under them")
     s.add_argument("--to-usb", action="store_true", help="copy each print file to the USB stick")
     s.add_argument("--usb-drive", metavar="MOUNT|LABEL", help="which USB drive, if several are plugged in")
     s.add_argument("--eject", action="store_true", help="with --to-usb: eject the stick afterwards")
@@ -160,6 +162,10 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("files", nargs="*", type=Path, metavar="FILE.goo")
     u.add_argument("--usb-drive", metavar="MOUNT|LABEL", help="which drive, if several are plugged in")
     u.add_argument("--eject", action="store_true", help="eject the drive afterwards")
+    d = sub.add_parser("desktop", help="add goo slicer to the app menu and open model files with it")
+    d.add_argument("--remove", action="store_true", help="take the launcher and icon out again")
+    d.add_argument("--no-defaults", action="store_true",
+                   help="don't make it the app that opens model files")
     g = sub.add_parser("gui", help="open the goo slicer window")
     g.add_argument("models", nargs="*", type=Path, metavar="MODEL.stl")
     return p
@@ -211,8 +217,21 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
     supports, sset, hollowing = job.supports, job.support_settings, job.hollowing
     progress = getattr(args, "on_progress", None) or _progress
     done = slice_prepared(job, args, printer, resin, out_path, preview_dir, progress)
+    # Islands the automatic supports missed: support them and slice again (twice at most).
+    island_rounds = []
+    if job.supports and not args.no_checks and not args.keep_islands:
+        for _ in range(2):
+            islands = [i for i in done.issues if i.kind == "island"]
+            added = job.add_island_supports(islands)
+            if not added:
+                break
+            island_rounds.append((len(islands), added))
+            if sys.stderr.isatty():
+                print(f"\r{len(islands)} island(s) found: added {added} support(s), slicing again", file=sys.stderr)
+            done = slice_prepared(job, args, printer, resin, out_path, preview_dir, progress)
     if sys.stderr.isatty():
         print(file=sys.stderr)
+    mesh, supports = job.combined(), job.supports
     n, volume_mm3, seconds, areas = done.layers, done.volume_mm3, done.print_time_s, done.areas
     empty_layers, issues = done.empty_layers, done.issues
     bleed = bleed_layers(resin, lh)
@@ -222,12 +241,18 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
 
     size = mesh.bounds[1] - mesh.bounds[0]
     volume_ml = volume_mm3 / 1000
+    resin_use = resin_breakdown(volume_ml, job, resin)
     warnings = []
     if not model_only.is_watertight:
         warnings.append("mesh is not watertight; filled with the nonzero rule, check the preview")
     if empty_layers:
         warnings.append(f"{empty_layers} empty layer(s)")
     peel = area_analysis(areas, resin.bottom_layers + resin.transition_layers)
+    if peel["largest_increase_mm2"] >= LARGE_AREA_JUMP_MM2:
+        warnings.append(f"layer {peel['largest_increase_layer']} adds {peel['largest_increase_mm2']:.0f} mm² at once: "
+                        "a large flat area peels hard"
+                        + ("; turning the model (--orient, or a 20-45° tilt) spreads it over many layers"
+                           if not args.orient else ""))
     result.update({
         "output": str(writer_path) if writer_path else None,
         "size_mm": [_round(v) for v in size],
@@ -235,8 +260,7 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
         "layer_height_mm": lh,
         "volume_ml": _round(volume_ml),
         "weight_g": _round(volume_ml * resin.density_g_ml),
-        "cost": _round(volume_ml / 1000 * resin.price_per_liter, 2),
-        "price_unit": resin.price_unit,
+        "resin": resin_use,
         "print_time_s": round(seconds),
         "layer_area": peel,
         "compensation": {"xy_mm": resin.xy_offset_mm, "elephant_foot_mm": resin.elephant_foot_mm,
@@ -254,7 +278,11 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
             print(f"                {pl['model']} at x={pl['x_mm']:.1f} y={pl['y_mm']:.1f} mm{turned}")
     print(f"  size        {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} mm")
     print(f"  layers      {n} @ {lh} mm")
-    print(f"  resin       {volume_ml:.2f} ml, {volume_ml * resin.density_g_ml:.1f} g")
+    print(f"  resin       {volume_ml:.2f} ml, {volume_ml * resin.density_g_ml:.1f} g"
+          + (f" ({_percent(resin_use['bottle_percent'])} of a {resin.bottle_g:g} g bottle)"
+             if "bottle_percent" in resin_use else ""))
+    if "model_ml" in resin_use:
+        print(f"              model {resin_use['model_ml']:.2f} ml, supports and raft {resin_use['supports_ml']:.2f} ml")
     print(f"  print time  {format_duration(seconds)} (estimate)")
     if peel["largest_mm2"]:
         print(f"  layer area  largest {peel['largest_mm2']:.0f} mm² (layer {peel['largest_layer']}), "
@@ -275,6 +303,9 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
             details.append(f"{supports.rafts} raft{'s' if supports.rafts > 1 else ''}")
         if details:
             print(f"              {', '.join(details)}")
+        if island_rounds:
+            print(f"              {sum(a for _, a in island_rounds)} added under islands the checks found "
+                  f"({island_rounds[0][0]} island{'s' if island_rounds[0][0] != 1 else ''}), then sliced again")
     if args.hollow:
         if hollowing:
             print(f"  hollowed    {hollowing.cavities} cavit{'y' if hollowing.cavities == 1 else 'ies'}, "
@@ -300,13 +331,41 @@ def slice_job(name: str, models: list[Path], out_path: Path | None, args: argpar
             print(f"  repaired    {(Path(label).name + ': ') if label else ''}{r['summary']}")
     for w in warnings:
         print(f"  warning     {w}")
-    _print_issues(issues)
+    _print_issues(issues, supports=job.supports is not None)
+    if sheet and issues:
+        pictures = save_issue_pictures(job, args, printer, issues, preview_dir / "issues")
+        result["issue_pictures"] = [str(p) for p in pictures]
     if sheet:
-        print(f"  preview     {preview_dir}")
+        print(f"  preview     {preview_dir}" + (f" (close-ups of problems in {preview_dir / 'issues'})"
+                                                  if issues else ""))
     if writer_path:
         print(f"  wrote       {writer_path}")
     print(f"  took        {time.perf_counter() - t0:.1f} s")
     return result
+
+
+def _percent(p: float) -> str:
+    return "under 0.1 %" if p < 0.1 else f"{p:.1f} %"
+
+
+# A layer that adds this much area over the one below gets a warning (peel force).
+LARGE_AREA_JUMP_MM2 = 600.0
+
+
+def resin_breakdown(volume_ml: float, job, resin) -> dict:
+    """How the print's resin divides up. The total comes from the exposed pixels;
+    the model's share from its mesh volume (less any hollowed cavity), so the
+    supports' share is the difference (overlaps between the two count once)."""
+    out: dict = {"total_ml": _round(volume_ml), "weight_g": _round(volume_ml * resin.density_g_ml)}
+    if resin.bottle_g:
+        out["bottle_percent"] = _round(100 * volume_ml * resin.density_g_ml / resin.bottle_g, 2)
+    if job.supports and job.supports.mesh is not None and job.mesh.is_watertight:
+        model = job.mesh.volume / 1000
+        if job.hollowing:
+            model -= job.hollowing.cavity_volume_mm3 / 1000
+        model = min(max(model, 0.0), volume_ml)
+        out["model_ml"], out["supports_ml"] = _round(model), _round(volume_ml - model)
+    return out
 
 
 def area_analysis(areas: list[float], skip: int) -> dict:
@@ -328,7 +387,27 @@ def area_analysis(areas: list[float], skip: int) -> dict:
             "largest_increase_layer": j + 1 if len(inc) else None}
 
 
-def _print_issues(issues: list[Issue], limit: int = 5) -> None:
+def save_issue_pictures(job, args, printer, issues: list[Issue], folder: Path, limit: int = 12) -> list[Path]:
+    """A close-up of the layer where each of the biggest problems starts."""
+    from .issues import picture
+    from .job import layer_shapes
+    chosen = sorted(issues, key=lambda i: -i.area_mm2)[:limit]
+    at = {id(i): i.layer if i.peak_layer is None else i.peak_layer for i in chosen}
+    shapes = layer_shapes(job, args, printer, [*at.values()] + [v - 1 for v in at.values()])
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("*.png"):
+        old.unlink()
+    paths = []
+    for n, issue in enumerate(sorted(chosen, key=lambda i: i.layer), 1):
+        img = picture(issue, shapes[at[id(issue)]], shapes.get(at[id(issue)] - 1), printer)
+        p = folder / f"{n:02d}_{issue.kind}_layer{issue.layer}.png"
+        Image.fromarray(img).save(p)
+        paths.append(p)
+    return paths
+
+
+def _print_issues(issues: list[Issue], limit: int = 5, supports: bool = False) -> None:
+    from .issues import advice
     for kind in ("resin_trap", "suction_cup", "island"):
         found = [i for i in issues if i.kind == kind]
         if not found:
@@ -339,6 +418,7 @@ def _print_issues(issues: list[Issue], limit: int = 5) -> None:
             print(f"                {i.describe()}")
         if len(found) > limit:
             print(f"                ... and {len(found) - limit} more (see --report)")
+        print(f"                fix: {advice(found[0], supports)}")
 
 
 def plan_jobs(args: argparse.Namespace) -> list[tuple[str, list[Path]]]:
@@ -375,10 +455,13 @@ def cmd_slice(args: argparse.Namespace) -> int:
         out_path = None if args.no_goo else output_path(stem, args, len(jobs))
         try:
             results.append(slice_job(name, models, out_path, args, printer, resin, preview_dir))
+            if getattr(args, "on_result", None):
+                args.on_result(results[-1])
         except (MeshError, HollowError, ValueError, goo.GooError, OSError) as e:
             key = "model" if len(models) == 1 else "plate"
             results.append({key: name, "error": str(e)})
-            print(f"error: {name}: {e}", file=sys.stderr)
+            named = any(str(e).startswith(str(m)) for m in models)  # the message names the file already
+            print(f"error: {e}" if named else f"error: {name}: {e}", file=sys.stderr)
 
     if args.report:
         profile_hash = hashlib.sha256(json.dumps(
@@ -582,6 +665,11 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_usb(args)
         if args.command == "calibrate":
             return cmd_calibrate(args)
+        if args.command == "desktop":
+            from .desktop import install, remove
+            for line in (remove() if args.remove else install(not args.no_defaults)):
+                print(line)
+            return 0
         if args.command == "gui":
             from .gui import run
             return run([str(m) for m in args.models])

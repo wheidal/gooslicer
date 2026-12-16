@@ -58,3 +58,32 @@ def test_calibrate_argv():
     from gooslicer.gui import calibrate_argv
     args = build_parser().parse_args(calibrate_argv(Options(output_dir="/tmp/out")))
     assert args.command == "calibrate" and str(args.output) == "/tmp/out/calibration"
+
+
+def test_fit_point_matches_fit_image():
+    import numpy as np
+    from gooslicer.gui import fit_point
+    img = np.zeros((1000, 1600), np.uint8)
+    img[300:310, 1200:1210] = 255  # a dot
+    crop = (200, 700, 900, 1400)
+    for mirror in (False, True):
+        out = fit_image(img, 200, 150, crop, mirror_x=mirror)
+        ys, xs = np.nonzero(out)
+        x, y = fit_point(305, 1205, img.shape, 200, 150, crop, mirror)
+        assert abs(x - xs.mean()) < 1.5 and abs(y - ys.mean()) < 1.5
+
+
+def test_edit_history():
+    from gooslicer.gui import EditHistory
+    from gooslicer.job import SupportEdits
+    e, h = SupportEdits(), EditHistory()
+    h.record(e); e.added.append([1, 2, 3])
+    h.record(e); e.removed.append([4, 5, 6])
+    assert h.undo(e) and e.removed == [] and e.added == [[1, 2, 3]]
+    assert h.undo(e) and e.added == []
+    assert not h.undo(e)
+    assert h.redo(e) and e.added == [[1, 2, 3]]
+    h.record(e); e.added.append([7, 8, 9])  # a new edit clears redo
+    assert not h.redo(e)
+    h.record(e); h.forget_last()  # an edit that couldn't be done
+    assert h.undo(e) and e.added == [[1, 2, 3]]

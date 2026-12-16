@@ -41,6 +41,7 @@ gooslicer gui part.stl                             # the window: 3D preview, sup
 gooslicer slice part.stl --to-usb --eject          # copy the .goo to the USB stick, then eject it
 gooslicer usb                                      # list USB drives; `gooslicer usb a.goo --eject` copies
 gooslicer watch ~/prints --supports --to-usb       # slice every model saved into a folder
+gooslicer desktop                                  # add goo slicer to the app menu; open STL/3MF files with it
 gooslicer calibrate                                # test prints at 5 exposures + what to measure
 gooslicer calibrate --square 10.06 --base 44.2      # measurements -> [compensation] settings
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5
@@ -52,7 +53,16 @@ gooslicer profiles
 ```
 
 Every slice repairs the mesh and checks for islands, suction cups and resin traps
-(`--no-repair`, `--no-checks` to skip).
+(`--no-repair`, `--no-checks` to skip). Each kind of problem comes with a suggested fix, and
+`--preview DIR` saves a close-up of each in `DIR/issues/`. With `--supports`, islands the
+automatic supports missed get supports of their own and the model is sliced again
+(`--keep-islands` to only report them). The summary splits the resin between the model and
+the supports, and says how much of a bottle that is (`bottle_g` in the resin profile).
+
+In the window: drag to turn the 3D view, click to add or remove a support, shift-drag to
+add several, Ctrl+Z / Ctrl+Y to undo and redo. After slicing, click a problem in the list to
+see it on its layer. **Edit...** next to the resin changes a profile's main values and saves
+it as your own in `~/.config/gooslicer/resins/` (comments kept; built-in ones aren't changed).
 
 Profiles are looked up in `./profiles/`, then `~/.config/gooslicer/`, then the built-in ones.
 The default resin profile, `elegoo-standard-grey-0.05`, is a **starting point** taken from

@@ -150,6 +150,60 @@ def fit_image(img: np.ndarray, box_w: int, box_h: int, crop=None, mirror_x: bool
     return cv2.resize(img, size, interpolation=cv2.INTER_AREA)
 
 
+def fit_point(row: float, col: float, shape: tuple[int, int], box_w: int, box_h: int,
+              crop=None, mirror_x: bool = False) -> tuple[float, float]:
+    """Where LCD pixel (row, col) lands in fit_image's result: (x, y)."""
+    h, w = shape
+    r_off = c_off = 0
+    if crop:
+        r0, r1, c0, c1 = crop
+        pad = 40
+        r_off, c_off = max(0, r0 - pad), max(0, c0 - pad)
+        h, w = min(h, r1 + pad) - r_off, min(w, c1 + pad) - c_off
+    r, c = row - r_off, col - c_off
+    if mirror_x:
+        c = w - 1 - c
+    scale = min(box_w / w, box_h / h, 1.0)
+    sw, sh = max(1, int(w * scale)), max(1, int(h * scale))
+    return (c + 0.5) * sw / w, (r + 0.5) * sh / h
+
+
+class EditHistory:
+    """Undo and redo for hand edits of supports: snapshots of the edit lists."""
+
+    def __init__(self) -> None:
+        self.undo_stack: list[tuple[list, list]] = []
+        self.redo_stack: list[tuple[list, list]] = []
+
+    @staticmethod
+    def _snap(edits) -> tuple[list, list]:
+        return [list(p) for p in edits.added], [list(p) for p in edits.removed]
+
+    def record(self, edits) -> None:
+        """Call before changing `edits`."""
+        self.undo_stack.append(self._snap(edits))
+        self.redo_stack.clear()
+
+    def forget_last(self) -> None:
+        """The change after the last record() was taken back (it couldn't be done)."""
+        if self.undo_stack:
+            self.undo_stack.pop()
+
+    def undo(self, edits) -> bool:
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self._snap(edits))
+        edits.added, edits.removed = self.undo_stack.pop()
+        return True
+
+    def redo(self, edits) -> bool:
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self._snap(edits))
+        edits.added, edits.removed = self.redo_stack.pop()
+        return True
+
+
 def run(models: list[str] | None = None) -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -179,7 +233,10 @@ def run(models: list[str] | None = None) -> int:
                    "mode": "model", "parts": [], "frame": None, "yaw": 35.0, "pitch": 25.0, "zoom": 1.0,
                    "view": None, "offset": (0, 0), "drag": None, "pending": False,
                    # prepared job and hand edits of its supports
-                   "job": None, "job_name": "", "edits": SupportEdits()}
+                   "job": None, "job_name": "", "edits": SupportEdits(), "history": EditHistory(),
+                   "paint": None,  # shift-drag: points added so far in this stroke
+                   # problems the checks found in the last slice, and the one picked
+                   "issues": [], "issue_marker": None, "issue_supports": False}
 
     printers = list(list_profiles("printers")) or [DEFAULT_PRINTER]
     resins = list(list_profiles("resins")) or [DEFAULT_RESIN]
@@ -223,7 +280,10 @@ def run(models: list[str] | None = None) -> int:
     sbox = ttk.LabelFrame(left, text="Settings", padding=6)
     sbox.pack(fill="x", pady=(8, 0))
     row(sbox, "Printer", lambda f: ttk.Combobox(f, textvariable=v["printer"], values=printers, state="readonly"))
-    row(sbox, "Resin", lambda f: ttk.Combobox(f, textvariable=v["resin"], values=resins, state="readonly"))
+    resin_box = row(sbox, "Resin", lambda f: ttk.Combobox(f, textvariable=v["resin"], values=resins,
+                                                         state="readonly", width=24))
+    resin_edit_btn = ttk.Button(resin_box.master, text="Edit...", width=6)
+    resin_edit_btn.pack(side="left", padx=(4, 0))
     row(sbox, "Layer height (mm)", lambda f: ttk.Entry(f, textvariable=v["layer_height"]))
     ttk.Label(sbox, text="blank = the resin profile's", foreground="gray").pack(anchor="e")
     row(sbox, "Anti-aliasing", lambda f: ttk.Combobox(f, textvariable=v["anti_alias"],
@@ -284,6 +344,10 @@ def run(models: list[str] | None = None) -> int:
     view3d_btn.pack(side="right", padx=(4, 0))
     clear_btn = ttk.Button(top, text="Clear support edits", state="disabled")
     clear_btn.pack(side="right", padx=(4, 0))
+    redo_btn = ttk.Button(top, text="Redo", width=5, state="disabled")
+    redo_btn.pack(side="right", padx=(4, 0))
+    undo_btn = ttk.Button(top, text="Undo", width=5, state="disabled")
+    undo_btn.pack(side="right", padx=(4, 0))
     uv_btn = ttk.Button(top, text="Open in UVtools", state="disabled")
     uv_btn.pack(side="right")
     open_btn = ttk.Button(top, text="Open .goo...")
@@ -297,9 +361,15 @@ def run(models: list[str] | None = None) -> int:
     slider.pack(side="left", fill="x", expand=True)
     layer_label = ttk.Label(bottom, text="", width=48)
     layer_label.pack(side="left", padx=8)
-    log = tk.Text(right, height=9, wrap="word", font="TkFixedFont")
-    log.pack(fill="x", pady=(6, 0))
+    lower = ttk.Frame(right)
+    lower.pack(fill="x", pady=(6, 0))
+    log = tk.Text(lower, height=9, wrap="word", font="TkFixedFont", width=60)
+    log.pack(side="left", fill="both", expand=True)
     log.configure(state="disabled")
+    pbox = ttk.LabelFrame(lower, text="Problems (click to see)", padding=4)
+    pbox.pack(side="left", fill="y", padx=(6, 0))
+    problem_list = tk.Listbox(pbox, height=8, width=34, exportselection=False)
+    problem_list.pack(fill="both", expand=True)
 
     # ---- behaviour ------------------------------------------------------
     def write_log(text: str) -> None:
@@ -365,9 +435,17 @@ def run(models: list[str] | None = None) -> int:
             show_3d()
 
     def on_press(e) -> None:
+        if e.state & 0x1 and state["mode"] == "3d" and can_edit():  # Shift: paint supports
+            state["history"].record(state["edits"])
+            state["paint"] = []
+            paint_at(e.x, e.y)
+            return
         state["drag"] = (e.x, e.y, state["yaw"], state["pitch"], False)
 
     def on_motion(e) -> None:
+        if state["paint"] is not None:
+            paint_at(e.x, e.y)
+            return
         d = state["drag"]
         if d is None or state["mode"] == "layers":
             return
@@ -386,6 +464,14 @@ def run(models: list[str] | None = None) -> int:
             root.after(15, frame)
 
     def on_release(e) -> None:
+        if state["paint"] is not None:
+            stroke, state["paint"] = state["paint"], None
+            if stroke:
+                write_log(f"added {len(stroke)} support point{'s' if len(stroke) != 1 else ''}\n")
+                regenerate(check_last=False)
+            else:
+                state["history"].forget_last()
+            return
         d, state["drag"] = state["drag"], None
         if d is None or state["mode"] == "layers":
             return
@@ -417,12 +503,12 @@ def run(models: list[str] | None = None) -> int:
         set_parts(parts)
         if job.supports:
             sp = job.supports
-            hint = "click the model to add a support, a support to remove it" if job.support_settings else ""
+            hint = ("click the model to add a support (shift-drag: several), a support to remove it"
+                    if job.support_settings else "")
             title.configure(text=f"{state['job_name']}: {sp.on_plate + sp.on_model} supports  ({hint})")
         else:
             title.configure(text=f"{state['job_name']}  (no supports: tick Supports to add them)")
-        n_edits = len(state["edits"].added) + len(state["edits"].removed)
-        clear_btn.configure(state="normal" if n_edits else "disabled")
+        update_edit_buttons()
         show_3d()
 
     def prepare_worker(argv: list[str], selected: str | None) -> None:
@@ -435,6 +521,8 @@ def run(models: list[str] | None = None) -> int:
                 name, models = next(((n, m) for n, m in jobs if selected and str(m[0]) == selected), jobs[0])
                 frame = frame_of(models, args)
                 edits = state["edits"] if state["edits"].frame == frame else SupportEdits(frame=frame)
+                if edits is not state["edits"]:
+                    state["history"] = EditHistory()
                 job = prepare(models, args, printer, resin, edits)
             events.put(("prepared", (name, job, edits)))
         except SystemExit:
@@ -458,24 +546,50 @@ def run(models: list[str] | None = None) -> int:
         write_log("preparing the 3D preview...\n")
         threading.Thread(target=prepare_worker, args=(argv, selected), daemon=True).start()
 
+    def can_edit() -> bool:
+        job = state["job"]
+        return (job is not None and state["view"] is not None and job.support_settings is not None
+                and not state["busy"])
+
+    def paint_at(cx: int, cy: int) -> None:
+        """Shift-drag: a support point on the model's underside about every support spacing."""
+        hit = state["view"].pick(cx, cy)
+        if hit is None or hit[0] != 0:
+            return
+        _, face, point = hit
+        job = state["job"]
+        if job.mesh.face_normals[face][2] > -0.05:  # only surfaces facing down can take a support
+            return
+        stroke = state["paint"]
+        if stroke and np.linalg.norm(np.array(stroke[-1]) - point) < job.support_settings.spacing_mm:
+            return
+        p = [round(float(c), 3) for c in point]
+        stroke.append(p)
+        state["edits"].added.append(p)
+        x, y = state["view"].project(point)
+        canvas.create_oval(x - 5, y - 5, x + 5, y + 5, outline="#40e040", width=2)
+
     def edit_support(cx: int, cy: int) -> None:
         job, view = state["job"], state["view"]
-        if job is None or view is None or job.support_settings is None or state["busy"]:
+        if not can_edit():
             return
         hit = view.pick(cx, cy)
         if hit is None:
             return
         part, _, point = hit
         edits = state["edits"]
+        state["history"].record(edits)
         if part == 0:
             edits.added.append([round(float(c), 3) for c in point])
         else:
             contacts = np.array(job.supports.contacts) if job.supports.contacts else np.empty((0, 3))
             if not len(contacts):
+                state["history"].forget_last()
                 return
             d = np.hypot(contacts[:, 0] - point[0], contacts[:, 1] - point[1])
             k = int(np.argmin(d))
             if d[k] > 2.5:
+                state["history"].forget_last()
                 return
             c = contacts[k]
             near_added = [a for a in edits.added if np.linalg.norm(np.array(a) - c) < 0.5]
@@ -483,9 +597,11 @@ def run(models: list[str] | None = None) -> int:
                 edits.added.remove(near_added[0])
             else:
                 edits.removed.append([round(float(v), 3) for v in c])
-        regenerate()
+        regenerate(check_last=part == 0)
 
-    def regenerate() -> None:
+    def regenerate(check_last: bool = False) -> None:
+        """New supports for the current edits. check_last: the last added point was
+        just clicked; take it back if it can't hold a support."""
         job = state["job"]
         set_busy(True)
 
@@ -496,9 +612,10 @@ def run(models: list[str] | None = None) -> int:
                 before = job.supports.skipped
                 new = generate_supports(job.mesh, job.support_settings, avoid,
                                         added=state["edits"].added, removed=state["edits"].removed)
-                if new.skipped > before:
+                if check_last and new.skipped > before:
                     events.put(("log", "that spot can't take a support (only surfaces facing down can)\n"))
                     state["edits"].added.pop()
+                    state["history"].forget_last()
                     new = generate_supports(job.mesh, job.support_settings, avoid,
                                             added=state["edits"].added, removed=state["edits"].removed)
                 job.supports = new
@@ -509,12 +626,33 @@ def run(models: list[str] | None = None) -> int:
         threading.Thread(target=work, daemon=True).start()
 
     def clear_edits() -> None:
-        state["edits"] = SupportEdits(frame=state["edits"].frame)
-        if state["job"] is not None and state["job"].support_settings is not None:
+        if not can_edit():
+            return
+        state["history"].record(state["edits"])
+        state["edits"].added, state["edits"].removed = [], []
+        regenerate()
+
+    def undo(*_) -> None:
+        if can_edit() and state["history"].undo(state["edits"]):
             regenerate()
+
+    def redo(*_) -> None:
+        if can_edit() and state["history"].redo(state["edits"]):
+            regenerate()
+
+    def update_edit_buttons() -> None:
+        edits, h = state["edits"], state["history"]
+        clear_btn.configure(state="normal" if edits.added or edits.removed else "disabled")
+        undo_btn.configure(state="normal" if h.undo_stack else "disabled")
+        redo_btn.configure(state="normal" if h.redo_stack else "disabled")
 
     view3d_btn.configure(command=start_preview)
     clear_btn.configure(command=clear_edits)
+    undo_btn.configure(command=undo)
+    redo_btn.configure(command=redo)
+    root.bind("<Control-z>", undo)
+    root.bind("<Control-y>", redo)
+    root.bind("<Control-Z>", redo)  # Ctrl+Shift+Z
 
     def refresh_models() -> None:
         model_list.delete(0, "end")
@@ -548,12 +686,111 @@ def run(models: list[str] | None = None) -> int:
         i = int(float(slider.get()))
         crop = state["crop"] if v["zoom"].get() else None
         try:
-            mirror = load_printer(v["printer"].get()).mirror_x
+            printer = load_printer(v["printer"].get())
         except Exception:
-            mirror = False
-        img = fit_image(lf.image(i), canvas.winfo_width() - 10, canvas.winfo_height() - 10, crop, mirror)
+            printer = None
+        mirror = printer.mirror_x if printer else False
+        box_w, box_h = canvas.winfo_width() - 10, canvas.winfo_height() - 10
+        img = fit_image(lf.image(i), box_w, box_h, crop, mirror)
         show_array(img)
         layer_label.configure(text=lf.describe(i))
+        issue = state["issue_marker"]
+        if issue is not None and printer is not None:  # circle the problem picked in the list
+            from .issues import plate_to_pixel
+            r, c = plate_to_pixel(issue["x_mm"], issue["y_mm"], printer)
+            if printer.mirror_x:  # the file holds the screen image, which is mirrored
+                c = lf.width - 1 - c
+            x, y = fit_point(r, c, (lf.height, lf.width), box_w, box_h, crop, mirror)
+            ih, iw = img.shape[:2]
+            x += canvas.winfo_width() // 2 - iw / 2
+            y += canvas.winfo_height() // 2 - ih / 2
+            rad = 22
+            canvas.create_oval(x - rad, y - rad, x + rad, y + rad, outline="#ff3030", width=3)
+
+    def show_results(result: dict) -> None:
+        """Fill the problem list from a slice's report entry."""
+        state["issues"] = result.get("issues", [])
+        state["issue_supports"] = "supports" in result
+        state["issue_marker"] = None
+        problem_list.delete(0, "end")
+        for d in state["issues"]:
+            problem_list.insert("end", f"{d['kind'].replace('_', ' ')}, layer {d['layer']}, "
+                                       f"{d['area_mm2']:.2f} mm²")
+        if not state["issues"] and result.get("checked"):
+            problem_list.insert("end", "none found")
+
+    def pick_problem(_=None) -> None:
+        from .checks import Issue
+        from .issues import advice
+        sel = problem_list.curselection()
+        if not sel or sel[0] >= len(state["issues"]):
+            return
+        d = state["issues"][sel[0]]
+        issue = Issue(**d)
+        write_log(f"{issue.describe()}\n  {advice(issue, state['issue_supports'])}\n")
+        if state["file"] is None:
+            return
+        state["issue_marker"] = d
+        state["mode"] = "layers"
+        layer = d["peak_layer"] if d.get("peak_layer") is not None else d["layer"]
+        slider.set(min(layer, len(state["file"]) - 1))
+        show_layer()
+
+    problem_list.bind("<<ListboxSelect>>", pick_problem)
+
+    def edit_resin() -> None:
+        """A small editor for the selected resin profile; saves a profile of your own."""
+        from .config import _find
+        from .profile_edit import RESIN_FIELDS, USER_DIR, read_values, save_resin
+        base = v["resin"].get()
+        try:
+            path = _find("resins", base)
+            current = read_values(path.read_text())
+        except Exception as e:  # show any problem with the file
+            messagebox.showerror("goo slicer", str(e))
+            return
+        win = tk.Toplevel(root)
+        win.title(f"Resin profile: {base}")
+        win.transient(root)
+        frm = ttk.Frame(win, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"From {path}", foreground="gray").grid(row=0, column=0, columnspan=2, sticky="w")
+        fields = {}
+        for n, (section, key, label, _) in enumerate(RESIN_FIELDS, 1):
+            ttk.Label(frm, text=label).grid(row=n, column=0, sticky="w", pady=1)
+            var = tk.StringVar(value=current[(section, key)])
+            ttk.Entry(frm, textvariable=var, width=28 if key == "name" else 10).grid(row=n, column=1, sticky="w")
+            fields[(section, key)] = var
+        n = len(RESIN_FIELDS) + 1
+        builtin = "profiles" in path.parts and path.is_relative_to(Path(__file__).parent)
+        ttk.Label(frm, text="Save as (file name)").grid(row=n, column=0, sticky="w", pady=(8, 0))
+        name_var = tk.StringVar(value=base)
+        ttk.Entry(frm, textvariable=name_var, width=28).grid(row=n, column=1, sticky="w", pady=(8, 0))
+        note = (f"Saved in {USER_DIR / 'resins'}\n"
+                + ("The built-in profile stays as it is; with the same name, yours is used instead.\n"
+                   if builtin else "")
+                + "Other settings (lift and retract speeds): edit the file itself.")
+        ttk.Label(frm, text=note, foreground="gray").grid(row=n + 1, column=0, columnspan=2,
+                                                                           sticky="w", pady=(4, 0))
+
+        def save() -> None:
+            try:
+                dest = save_resin(base, name_var.get().strip(), {k: var.get() for k, var in fields.items()})
+            except Exception as e:  # bad values: say which, keep the dialog open
+                messagebox.showerror("goo slicer", str(e), parent=win)
+                return
+            names = list(list_profiles("resins"))
+            resin_box.configure(values=names)
+            v["resin"].set(dest.stem)
+            write_log(f"saved resin profile {dest}\n")
+            win.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=n + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(btns, text="Save", command=save).pack(side="right", padx=4)
+
+    resin_edit_btn.configure(command=edit_resin)
 
     def open_file(path: Path) -> None:
         try:
@@ -600,6 +837,7 @@ def run(models: list[str] | None = None) -> int:
         try:
             args = build_parser().parse_args(argv)
             args.on_progress = lambda done, total: events.put(("progress", done / total))
+            args.on_result = lambda result: events.put(("result", result))
             with contextlib.redirect_stdout(pipe), contextlib.redirect_stderr(pipe):
                 code = cmd_slice(args) if args.command == "slice" else cmd_calibrate(args)
         except SystemExit:  # argparse rejected an option; its message went to the log
@@ -660,6 +898,8 @@ def run(models: list[str] | None = None) -> int:
                             state["outputs"].append(Path(line.split("wrote", 1)[1].strip()))
                 elif kind == "progress":
                     progress["value"] = value
+                elif kind == "result":
+                    show_results(value)
                 elif kind == "prepared":
                     state["job_name"], state["job"], state["edits"] = value
                     state["file"] = None

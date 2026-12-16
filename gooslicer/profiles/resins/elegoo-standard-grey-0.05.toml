@@ -18,8 +18,7 @@ layer_height_mm = 0.05
 bottom_layers = 2
 transition_layers = 5
 density_g_ml = 1.1        # typical for Elegoo Standard; CHITUBOX's ROOK.goo uses 1.1
-price_per_liter = 0.0     # enter what you paid per liter to get cost estimates
-price_unit = "$/L"
+bottle_g = 1000           # the bottle you buy: the summary says how much of one a print uses
 
 [exposure]
 normal_s = 2.5

@@ -30,7 +30,8 @@ from .pipeline import in_order
 from .preview import ContactSheet, contact_sheet_indices, parse_layer_spec, save_layer_png
 from .render import render_thumbnail
 from .slice import Slicer
-from .supports import SupportResult, SupportSettings, generate as generate_supports, lift as lift_model
+from .supports import (SupportResult, SupportSettings, generate as generate_supports, island_points,
+                       lift as lift_model)
 
 # Settings that decide where the model ends up; support edits are only valid
 # for the same values.
@@ -74,6 +75,29 @@ class Prepared:
     support_settings: SupportSettings | None = None
     hollowing: Hollowing | None = None
     result: dict = field(default_factory=dict)  # report entries so far
+    edits: SupportEdits | None = None
+    island_supports: list = field(default_factory=list)  # points added for islands the checks found
+
+    def add_island_supports(self, islands: list[Issue]) -> int:
+        """Regenerate the supports with extra points under these islands.
+        Returns how many points were added (0: nothing to do)."""
+        if self.supports is None or not islands:
+            return 0
+        new = island_points(self.mesh, islands, self.layer_height)
+        if not new:
+            return 0
+        before = self.supports.on_plate + self.supports.on_model
+        self.island_supports += new
+        self.supports = self._generate()
+        self.result["supports"] = {**self.supports.summary(), "settings": self.support_settings.__dict__,
+                                   "for_islands": len(self.island_supports)}
+        return self.supports.on_plate + self.supports.on_model - before
+
+    def _generate(self) -> SupportResult:
+        h, sset, e = self.hollowing, self.support_settings, self.edits
+        avoid = inside_hole(h.holes, sset.tip_diameter_mm) if h and h.holes else None
+        return generate_supports(self.mesh, sset, avoid, added=(list(e.added) if e else []) + self.island_supports,
+                                 removed=e.removed if e else ())
 
     def combined(self) -> trimesh.Trimesh:
         if self.supports and self.supports.mesh is not None:
@@ -101,6 +125,12 @@ def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
             mesh, rep = repair(mesh)
             result.setdefault("repair", {})[str(path)] = {**rep.__dict__, "summary": rep.summary()}
         mesh = transform(mesh, args.scale, args.rotate)
+        # Too big however it's turned: say so now, before working on it.
+        longest, reach = float(mesh.extents.max()), float(np.linalg.norm(printer.build_volume_mm))
+        if longest > reach:
+            e = mesh.extents
+            raise MeshError(f"{path}: model is {e[0]:.1f} x {e[1]:.1f} x {e[2]:.1f} mm, too big for the "
+                            f"printer in any direction (check the file's units; try --scale)")
         if args.orient:
             o = auto_orient(mesh, printer, args.support_angle)
             mesh = mesh.copy()
@@ -121,7 +151,7 @@ def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
     if not lo_lh <= lh <= hi_lh:
         raise MeshError(f"layer height {lh} mm is outside the printer's range {lo_lh}-{hi_lh} mm")
 
-    supports = sset = None
+    sset = None
     if args.supports:
         sset = support_settings(args)
         mesh = lift_model(mesh, sset)
@@ -137,13 +167,11 @@ def prepare(models: list[Path], args: argparse.Namespace, printer, resin,
                            max_slope_deg=35.0 if sset else 65.0)
         result["hollow"] = hollowing.summary() if hollowing else None
 
+    job = Prepared(mesh, lh, None, sset, hollowing, result, edits)
     if sset:
-        avoid = inside_hole(hollowing.holes, sset.tip_diameter_mm) if hollowing and hollowing.holes else None
-        supports = generate_supports(mesh, sset, avoid,
-                                     added=edits.added if edits else (), removed=edits.removed if edits else ())
-        result["supports"] = {**supports.summary(), "settings": sset.__dict__}
-
-    return Prepared(mesh, lh, supports, sset, hollowing, result)
+        job.supports = job._generate()
+        result["supports"] = {**job.supports.summary(), "settings": sset.__dict__}
+    return job
 
 
 @dataclass
@@ -233,6 +261,17 @@ def slice_prepared(job: Prepared, args: argparse.Namespace, printer, resin, out_
     if sheet is not None:
         sheet.save(preview_dir / "contact_sheet.png")
     return Sliced(n, volume_mm3, seconds, areas, empty_layers, issues, writer.path if writer else None)
+
+
+def layer_shapes(job: Prepared, args: argparse.Namespace, printer, indices) -> dict[int, object]:
+    """Some layers' shapes again (as the checks saw them), for pictures of issues."""
+    slicer = Slicer(job.combined(), printer, job.layer_height, antialias=args.anti_alias)
+    out = {}
+    for i in sorted(set(indices)):
+        if 0 <= i < slicer.num_layers:
+            layer = slicer.layer(i)
+            out[i] = job.hollowing.apply(layer, printer) if job.hollowing else layer
+    return out
 
 
 class _NullContext:

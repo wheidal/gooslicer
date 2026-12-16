@@ -84,13 +84,18 @@ def evaluate(mesh: trimesh.Trimesh, printer: Printer, directions: np.ndarray,
     cos_t = math.cos(math.radians(overhang_deg))
 
     volume = abs(mesh.volume) if mesh.is_volume else float(np.prod(mesh.extents))
-    pitch = max(0.25, (volume / 150_000) ** (1 / 3))
+    # About 150,000 voxels, but no finer than 0.25 mm, and at most ~4 million
+    # voxels in the bounding box (a thin or open mesh has little volume).
+    box = float(np.prod(np.maximum(mesh.extents, 1e-3)))
+    pitch = max(0.25, (volume / 150_000) ** (1 / 3), (box / 4_000_000) ** (1 / 3))
     placed = mesh.copy()
     placed.apply_translation(-placed.bounds[0])
     solid, x0, y1 = _voxelize(placed, printer, pitch)
     zz, rr, cc = np.nonzero(solid)
     pts = np.stack([x0 + (cc + 0.5) * pitch, y1 - (rr + 0.5) * pitch, (zz + 0.5) * pitch], axis=1)
     pts += mesh.bounds[0]
+    if len(pts) == 0:  # smaller than one voxel, or not closed: use the corners of the mesh
+        pts = np.asarray(mesh.vertices, dtype=float)
     bin_mm = max(pitch, 0.5)
 
     out = []
@@ -116,6 +121,8 @@ def cupped_volume(mesh: trimesh.Trimesh, down: np.ndarray, pitch: float = 0.3) -
     """Volume of suction cups and resin traps with this side down (coarse slicing)."""
     from .checks import Checker  # imported here: checks imports slice, which is heavy
 
+    # At most ~4 million voxels, whatever the model's size.
+    pitch = max(pitch, (float(np.prod(np.maximum(mesh.extents, 1e-3))) / 4_000_000) ** (1 / 3))
     m = mesh.copy()
     m.apply_transform(trimesh.geometry.align_vectors(down, [0, 0, -1.0]))
     m.apply_translation([0, 0, -m.bounds[0][2]])

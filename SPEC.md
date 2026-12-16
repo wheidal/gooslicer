@@ -171,7 +171,7 @@ Each check gives warnings with the layer range, area and XY position (`checks.py
 - **Not watertight:** passed on from repair.
 
 ### 5.8 Estimates
-- **Resin volume:** total lit pixels × pixel area × layer height, reported in ml. With anti-aliasing it would be pixel value / 255. Also give the cost if the resin profile has `price_per_liter`.
+- **Resin volume:** total lit pixels × pixel area × layer height, reported in ml. With anti-aliasing it would be pixel value / 255. With supports, split into model and supports (the model from its mesh volume); with `bottle_g` in the resin profile, also the share of a bottle. No cost: prices vary.
 - **Print time:** the sum over all layers of the wait times, exposure, lift distance / lift speed and retract distance / retract speed, for each stage, using bottom values for the bottom layers and stepped values for the transition layers. Check against the time shown on the printer and in CHITUBOX for the same file, and record how far off it is.
 
 ### 5.9 Encode / write (`.goo`)
@@ -190,7 +190,7 @@ Each check gives warnings with the layer range, area and XY position (`checks.py
 - References: the official spec repo (`elegooofficial/GOO`), mslicer's `goo_format` crate, and UVtools' GOO implementation. These are read only for understanding the format, and no code is copied without checking its license.
 
 ### 5.10 Report (`--report`)
-JSON: slicer version, printer, resin, `--set` overrides and a hash of the profiles used; then per model: input and output files, size, layers, layer height, resin volume / weight / cost, print time, repair actions, hollowing (cavities, volume saved, drain holes), issues (kind, layers, area, x/y) and warnings, or the error if it failed. One file covers a whole batch.
+JSON: slicer version, printer, resin, `--set` overrides and a hash of the profiles used; then per model: input and output files, size, layers, layer height, resin volume / weight (and the model / supports split), print time, repair actions, hollowing (cavities, volume saved, drain holes), issues (kind, layers, area, x/y) and warnings, or the error if it failed. One file covers a whole batch.
 
 ## 6. Architecture
 
@@ -309,6 +309,25 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 - **Code layout:** `job.py` holds preparation (`prepare`) and slicing (`slice_prepared`). `cli.py` parses, prints and writes reports; the window uses `job.py` directly for previews.
 - **Speed (Rook, 8 threads):** plain 17 → 14.7 s; with supports 35 → 18.4 s. Support preparation went from 12.4 s to 1.9 s (vectorized low-point search; frustums no longer compute their volume to check orientation). Cavity linking in the checks now works only inside the cavities' bounding box, and cavity sizes and centres moved to the per-layer analysis on the worker threads.
 - **Docs:** `docs/FIRST_PRINT.md`: safety, preparation, the calibration prints, washing and curing, and a table of failures with what to change.
+
+### Reliability and comfort (2026-12-16)
+
+- **Islands get supports:** after slicing with supports, any island the checks find gets support points (one per 3 mm square of the island, on the model's underside there). Then it slices again, twice at most. Islands in the supports themselves are left reported. `--keep-islands` only reports them. This catches ridges and edges pointing down, which the low-point and overhang rules miss.
+- **Problems explained:** each kind comes with a suggested fix. `--preview` saves close-ups in `issues/` (12 mm across): the layer in white, the layer below in blue, islands in yellow, cavities in orange. Cavities are drawn at their widest layer (`peak_layer` in the report).
+- **Window:**
+  - Undo and redo for support edits.
+  - Shift-drag adds points about one support spacing apart, on surfaces facing down only.
+  - A problem list: clicking one jumps to its layer with the spot circled.
+  - A resin editor: `profile_edit.py` changes values line by line, keeping the TOML comments. It saves to `~/.config/gooslicer/resins/` only after the result loads cleanly.
+- **Desktop:** `gooslicer desktop [--remove] [--no-defaults]` writes a freedesktop launcher and an icon drawn by the renderer. It becomes the default app only for model types that don't have one yet.
+- **Resin:** the summary splits the total between the model (mesh volume less the hollowed cavity) and the supports (the rest), and gives the share of a `bottle_g` bottle. Cost was dropped, since prices vary.
+- **Warnings:**
+  - A layer adding ≥ 600 mm² over the one below gets a peel warning.
+  - A model longer than the build volume's diagonal is refused before any work, with a hint to check the file's units.
+- **Robustness:** tested on the 93 STL/3MF/OBJ/PLY/OFF files in trimesh's test models (real and deliberately broken meshes). 66 slice, and 27 are refused with a clear message (empty files, point clouds, too big). Fixed along the way:
+  - orientation crashed on models smaller than one voxel;
+  - orientation tried to allocate terabytes for models in the wrong units;
+  - error messages named the file twice.
 
 ## 9. Phases
 

@@ -85,7 +85,7 @@ def place(
     if size[0] > bx + eps or size[1] > by + eps or size[2] > bz + eps:
         raise MeshError(
             f"model is {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} mm; "
-            f"build volume is {bx} x {by} x {bz} mm"
+            f"build volume is {bx} x {by} x {bz} mm (try --scale, or --rotate to fit it diagonally)"
         )
     if lo[0] < -bx / 2 - eps or hi[0] > bx / 2 + eps or lo[1] < -by / 2 - eps or hi[1] > by / 2 + eps:
         raise MeshError("model extends past the edge of the build plate; adjust --move")

@@ -35,3 +35,14 @@ def test_orient_needs_supports(tmp_path):
     stl = tmp_path / "c.stl"
     trimesh.creation.box([5, 5, 5]).export(stl)
     assert main(["slice", str(stl), "--orient", "--no-goo"]) == 1
+
+
+def test_tiny_and_huge_models(tmp_path):
+    import trimesh
+    from gooslicer.cli import main
+    tiny = trimesh.creation.box([0.1, 0.1, 0.1])
+    tiny.export(tmp_path / "tiny.stl")
+    assert main(["slice", str(tmp_path / "tiny.stl"), "--supports", "--orient", "--no-goo"]) == 0
+    huge = trimesh.creation.box([3000, 300, 2000])  # a file in the wrong units
+    huge.export(tmp_path / "huge.stl")
+    assert main(["slice", str(tmp_path / "huge.stl"), "--orient", "--no-goo"]) == 1
