@@ -87,11 +87,43 @@ def _run(cmd: list[str]) -> bool:
     return subprocess.run(cmd, capture_output=True).returncode == 0
 
 
+DEFAULT_TYPES = ("model/stl", "model/3mf", "model/obj", "text/x-ply", "model/x-off")
+
+
+def _other_apps(mime: str, own: str) -> list[str]:
+    """Other installed apps that say they open this type (from the desktop's mimeinfo.cache files)."""
+    import os
+    dirs = [_data_home()] + [Path(d) for d in (os.environ.get("XDG_DATA_DIRS")
+                                                or "/usr/local/share:/usr/share").split(":") if d]
+    apps = []
+    for d in dirs:
+        cache = d / "applications" / "mimeinfo.cache"
+        try:
+            for line in cache.read_text(errors="replace").splitlines():
+                if line.startswith(mime + "="):
+                    apps += [a for a in line.split("=", 1)[1].split(";") if a and a != own]
+        except OSError:
+            continue
+    return apps
+
+
 def install(set_defaults: bool = True) -> list[str]:
     """Write the launcher and icon. Returns what was done, for printing."""
     from PIL import Image
     done = []
     lp, ip = launcher_path(), icon_path()
+    # Which app opens each type, asked before our launcher exists: once it lists a
+    # type, the desktop may answer with it even where another app was opening it.
+    before = {}
+    if set_defaults and shutil.which("xdg-mime"):
+        for t in DEFAULT_TYPES:
+            current = subprocess.run(["xdg-mime", "query", "default", t], capture_output=True,
+                                     text=True).stdout.strip()
+            others = _other_apps(t, lp.name)
+            if current == lp.name and lp.exists():
+                before[t] = ""  # ours already
+            else:
+                before[t] = current if current and current != lp.name else (others[0] if others else "")
     lp.parent.mkdir(parents=True, exist_ok=True)
     ip.parent.mkdir(parents=True, exist_ok=True)
     lp.write_text(launcher_text(program()))
@@ -100,12 +132,10 @@ def install(set_defaults: bool = True) -> list[str]:
     done.append(f"icon      {ip}")
     _run(["update-desktop-database", str(lp.parent)])
     _run(["gtk-update-icon-cache", "-q", "-t", str(ip.parents[2])])
-    if set_defaults and shutil.which("xdg-mime"):
+    if before:
         mine, others = [], []
-        for t in ("model/stl", "model/3mf", "model/obj", "text/x-ply", "model/x-off"):
-            current = subprocess.run(["xdg-mime", "query", "default", t], capture_output=True,
-                                     text=True).stdout.strip()
-            if current in ("", lp.name):
+        for t, current in before.items():
+            if not current:
                 if _run(["xdg-mime", "default", lp.name, t]):
                     mine.append(t)
             else:
