@@ -317,7 +317,7 @@ def apply_theme(root, theme: str) -> dict:
 def run(models: list[str] | None = None, theme: str = "dark") -> int:
     import os
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import messagebox, ttk
     from PIL import Image, ImageTk
 
     from .cli import build_parser, cmd_calibrate, cmd_slice, plan_jobs
@@ -326,6 +326,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
     from .job import SupportEdits, frame_of, prepare
     from .mesh import FORMATS, load_mesh
     from .gpu_render import Renderer
+    from .pickers import pick
     from .render import BASE_COLOR, SUPPORT_COLOR
     from .supports import generate as generate_supports
 
@@ -797,12 +798,27 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
         if state["file"] is None:
             show_model()
 
+    def ask(kind: str, title: str, done, filters=None, start=None) -> None:
+        """The desktop's file picker; one at a time."""
+        if state.get("picking"):
+            return
+        state["picking"] = True
+
+        def finished(paths) -> None:
+            state["picking"] = False
+            done(paths)
+        pick(root, kind, title, finished, filters, start)
+
     def add_models() -> None:
-        pattern = " ".join(f"*{e} *{e.upper()}" for e in FORMATS)
-        paths = filedialog.askopenfilenames(title="Add model files", filetypes=[("Models", pattern), ("All", "*")])
-        opts.models += [str(Path(p)) for p in paths]
-        state["file"] = None
-        refresh_models()
+        def added(paths) -> None:
+            if paths:
+                opts.models += [str(Path(p)) for p in paths]
+                state["model_dir"] = str(Path(paths[0]).parent)
+                state["file"] = None
+                refresh_models()
+        patterns = [f"*{e}" for e in FORMATS] + [f"*{e.upper()}" for e in FORMATS]
+        ask("files", "Add model files", added, [("Models", patterns), ("All files", ["*"])],
+            state.get("model_dir"))
 
     def remove_models() -> None:
         for i in sorted(model_list.curselection(), reverse=True):
@@ -812,8 +828,9 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
     ttk.Button(mbtn, text="Add...", command=add_models).pack(side="left")
     ttk.Button(mbtn, text="Remove", command=remove_models).pack(side="left", padx=4)
     model_list.bind("<<ListboxSelect>>", lambda e: (state.update(file=None), show_model()))
-    ttk.Button(of, text="...", width=3, command=lambda: v["output_dir"].set(
-        filedialog.askdirectory(initialdir=v["output_dir"].get()) or v["output_dir"].get())).pack(side="left")
+    ttk.Button(of, text="...", width=3, command=lambda: ask(
+        "dir", "Where to put the print files",
+        lambda paths: paths and v["output_dir"].set(paths[0]), start=v["output_dir"].get())).pack(side="left")
 
     def show_layer(*_):
         lf: LayerFile | None = state["file"]
@@ -1058,9 +1075,8 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
         draw_chart()
 
     def open_dialog() -> None:
-        p = filedialog.askopenfilename(title="Open a .goo file", filetypes=[("GOO", "*.goo"), ("All", "*")])
-        if p:
-            open_file(Path(p))
+        ask("file", "Open a .goo file", lambda paths: paths and open_file(Path(paths[0])),
+            [("Print files", ["*.goo", "*.GOO"]), ("All files", ["*"])], v["output_dir"].get())
 
     def open_uvtools() -> None:
         if state["file"] is not None and shutil.which("uvtools"):

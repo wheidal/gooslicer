@@ -28,7 +28,9 @@ Upgrade later with `uv tool upgrade gooslicer` (or `pipx upgrade gooslicer`).
 
 The window draws its 3D view with the graphics card (OpenGL 3.3) when there is one,
 and without it otherwise (slower to turn and zoom); `GOOSLICER_NO_GPU=1` turns the
-graphics card off. `gooslicer gui --light` gives the light theme.
+graphics card off. `gooslicer gui --light` gives the light theme. File pickers are
+the desktop's own (GNOME's through zenity, or KDE's kdialog), or Tk's when neither
+is installed; `GOOSLICER_TK_DIALOGS=1` always uses Tk's.
 
 ## Development
 
