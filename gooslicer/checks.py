@@ -35,6 +35,9 @@ def _label(mask: np.ndarray, connectivity: int) -> tuple[np.ndarray, int]:
     return labels, n - 1
 # Cavities with a smaller largest cross-section are ignored (pinholes, slicing noise).
 MIN_CAVITY_AREA_MM2 = 0.1
+# Islands smaller than this (about 30 pixels, 0.1 x 0.1 mm) are ignored: isolated
+# stair-step pixels on sloping edges, depending on where the model sits on the pixel grid.
+MIN_ISLAND_AREA_MM2 = 0.01
 
 
 @dataclass
@@ -171,6 +174,8 @@ class Checker:
         rsum = np.bincount(labels.ravel(), weights=rows.ravel(), minlength=n + 1)
         csum = np.bincount(labels.ravel(), weights=cols.ravel(), minlength=n + 1)
         for i in np.flatnonzero(~supported):
+            if areas[i] * self.pixel_area < MIN_ISLAND_AREA_MM2:
+                continue
             x, y = self._xy(layer.row0 + rsum[i] / areas[i], layer.col0 + csum[i] / areas[i])
             self.islands.append(Issue("island", layer.index, layer.index, areas[i] * self.pixel_area, x, y))
 

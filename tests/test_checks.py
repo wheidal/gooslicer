@@ -100,3 +100,11 @@ def test_tube_on_legs_is_clean(printer):
     tube.apply_translation([0, 0, 2.5 + 2])
     legs = [box([1, 1, 2], [4.5 * np.cos(a), 4.5 * np.sin(a), 1]) for a in (0, 2.1, 4.2)]
     assert run_checks(trimesh.util.concatenate([tube] + legs), printer) == []
+
+
+def test_tiny_islands_are_ignored(printer):
+    base = box([10, 10, 2], [0, 0, 1])
+    speck = box([0.05, 0.05, 0.5], [12, 0, 5])  # 0.0025 mm^2 (under the 0.01 mm^2 limit)
+    real = box([0.2, 0.2, 0.5], [-12, 0, 5])  # 0.04 mm^2: reported
+    issues = run_checks(trimesh.util.concatenate([base, speck, real]), printer)
+    assert [i.kind for i in issues] == ["island"] and issues[0].x_mm < 0

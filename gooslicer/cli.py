@@ -11,12 +11,14 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+import trimesh
 
 from . import __version__
 from .config import ProfileError, list_profiles, load_printer, load_resin
 from .estimate import format_duration, layer_settings, print_time_s
 from .export import encode_layer, header_fields, layer_definition
 from .formats import goo
+from .arrange import arrange
 from .checks import Checker, Issue
 from .hollow import HollowError, hollow
 from .mesh import MeshError, load_mesh, place, repair, transform
@@ -87,6 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--report", type=Path, metavar="FILE.json", help="write a JSON report of the results")
     s.add_argument("--strict", action="store_true",
                    help="exit with code 2 if any check finds a problem")
+    s.add_argument("--plate", action="store_true",
+                   help="put all the models on one plate, in one .goo file (arranged automatically)")
+    s.add_argument("--copies", type=int, default=1, metavar="N", help="print N copies of each model")
+    s.add_argument("--spacing", type=float, default=3.0, metavar="MM",
+                   help="gap between models on a shared plate (default 3)")
     s.add_argument("--preview", type=Path, metavar="DIR",
                    help="write a contact sheet (and --preview-layers PNGs) here")
     s.add_argument("--preview-layers", default="", metavar="SPEC",
@@ -116,29 +123,42 @@ def _progress(done: int, total: int) -> None:
         print(f"\r  slicing layer {done}/{total}", end="", file=sys.stderr, flush=True)
 
 
-def output_path(model: Path, args: argparse.Namespace) -> Path:
+def output_path(stem: str, args: argparse.Namespace, jobs: int) -> Path:
     out = args.output
     if out is None:
-        return Path.cwd() / f"{model.stem}.goo"
-    if out.suffix.lower() == ".goo" and len(args.models) == 1:
+        return Path.cwd() / f"{stem}.goo"
+    if out.suffix.lower() == ".goo" and jobs == 1:
         return out
     out.mkdir(parents=True, exist_ok=True)
-    return out / f"{model.stem}.goo"
+    return out / f"{stem}.goo"
 
 
 def _round(v: float, n: int = 3) -> float:
     return round(float(v), n)
 
 
-def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir: Path | None) -> dict:
-    """Slice one model. Prints a summary; returns the model's report entry."""
+def slice_job(name: str, models: list[Path], out_path: Path | None, args: argparse.Namespace,
+              printer, resin, preview_dir: Path | None) -> dict:
+    """Slice one print: a single model, or several arranged on one plate.
+    Prints a summary; returns the job's report entry."""
     t0 = time.perf_counter()
-    result: dict = {"model": str(model)}
-    mesh = load_mesh(model)
-    if not args.no_repair:
-        mesh, rep = repair(mesh)
-        result["repair"] = {**rep.__dict__, "summary": rep.summary()}
-    mesh = place(transform(mesh, args.scale, args.rotate), printer, args.move)
+    result: dict = {"model": name} if len(models) == 1 else {"plate": name, "models": [str(m) for m in models]}
+    prepared: dict[Path, trimesh.Trimesh] = {}
+    for path in dict.fromkeys(models):  # each file once, even with --copies
+        mesh = load_mesh(path)
+        if not args.no_repair:
+            mesh, rep = repair(mesh)
+            result.setdefault("repair", {})[str(path)] = {**rep.__dict__, "summary": rep.summary()}
+        prepared[path] = transform(mesh, args.scale, args.rotate)
+    if len(models) == 1:
+        mesh = place(prepared[models[0]], printer, args.move)
+        if "repair" in result:
+            result["repair"] = result["repair"][str(models[0])]
+    else:
+        parts, placements = arrange([prepared[m] for m in models], [m.name for m in models],
+                                    printer, args.spacing)
+        mesh = place(trimesh.util.concatenate(parts), printer)
+        result["placements"] = [pl.to_dict() for pl in placements]
     lh = args.layer_height or resin.layer_height_mm
     lo_lh, hi_lh = printer.layer_height_range_mm
     if not lo_lh <= lh <= hi_lh:
@@ -160,7 +180,7 @@ def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir
         sheet_idx = set(contact_sheet_indices(n))
     checker = None if args.no_checks else Checker(printer)
 
-    writer = None if args.no_goo else goo.GooWriter(output_path(model, args))
+    writer = None if args.no_goo or out_path is None else goo.GooWriter(out_path)
     lit = 0.0
     empty_layers = 0
     with writer if writer else _NullContext():
@@ -216,7 +236,12 @@ def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir
         "warnings": warnings,
     })
 
-    print(f"{model}:")
+    print(f"{name}:")
+    if "placements" in result:
+        print(f"  plate       {len(models)} models")
+        for pl in result["placements"]:
+            turned = ", turned 90°" if pl["rotated"] else ""
+            print(f"                {pl['model']} at x={pl['x_mm']:.1f} y={pl['y_mm']:.1f} mm{turned}")
     print(f"  size        {size[0]:.2f} x {size[1]:.2f} x {size[2]:.2f} mm")
     print(f"  layers      {n} @ {lh} mm")
     print(f"  resin       {volume_ml:.2f} ml, {volume_ml * resin.density_g_ml:.1f} g")
@@ -231,8 +256,10 @@ def slice_one(model: Path, args: argparse.Namespace, printer, resin, preview_dir
                 print("  warning     no drain holes: the cavity will trap liquid resin")
         else:
             print(f"  hollowed    no: nothing is thicker than 2 x {args.hollow} mm walls")
-    if "repair" in result and result["repair"]["summary"] != "nothing to fix":
-        print(f"  repaired    {result['repair']['summary']}")
+    repairs = result.get("repair", {})
+    for label, r in ([(None, repairs)] if "summary" in repairs else list(repairs.items())):
+        if r["summary"] != "nothing to fix":
+            print(f"  repaired    {(Path(label).name + ': ') if label else ''}{r['summary']}")
     for w in warnings:
         print(f"  warning     {w}")
     _print_issues(issues)
@@ -272,16 +299,30 @@ def cmd_slice(args: argparse.Namespace) -> int:
     if resin.placeholder:
         print(f"warning: resin profile {resin.key!r} is a placeholder; its settings are not "
               "verified for any resin", file=sys.stderr)
+    if args.copies < 1:
+        raise ProfileError("--copies must be at least 1")
+    if (args.plate or args.copies > 1) and args.move != (0.0, 0.0):
+        raise ProfileError("--move can't be used with --plate or --copies (models are arranged automatically)")
+
+    if args.plate:
+        stem = args.models[0].stem if len(set(args.models)) == 1 else f"{args.models[0].stem}_plate"
+        jobs = [(stem, [m for m in args.models for _ in range(args.copies)])]
+    else:
+        jobs = [(m.stem, [m] * args.copies) for m in args.models]
+
     results = []
-    for model in args.models:
+    for stem, models in jobs:
         preview_dir = args.preview
-        if preview_dir and len(args.models) > 1:
-            preview_dir = preview_dir / model.stem
+        if preview_dir and len(jobs) > 1:
+            preview_dir = preview_dir / stem
+        name = str(models[0]) if len(models) == 1 else stem
+        out_path = None if args.no_goo else output_path(stem, args, len(jobs))
         try:
-            results.append(slice_one(model, args, printer, resin, preview_dir))
+            results.append(slice_job(name, models, out_path, args, printer, resin, preview_dir))
         except (MeshError, HollowError, ValueError, goo.GooError, OSError) as e:
-            results.append({"model": str(model), "error": str(e)})
-            print(f"error: {model}: {e}", file=sys.stderr)
+            key = "model" if len(models) == 1 else "plate"
+            results.append({key: name, "error": str(e)})
+            print(f"error: {name}: {e}", file=sys.stderr)
 
     if args.report:
         profile_hash = hashlib.sha256(json.dumps(

@@ -30,6 +30,8 @@ uv venv && uv pip install -e . pytest
 gooslicer slice model.stl                         # writes model.goo here
 gooslicer slice model.stl -o out/ --rotate 0,0,30 --preview out/prev --preview-layers every:250
 gooslicer slice parts/*.stl -o out/ --report out/report.json   # batch: one .goo per model
+gooslicer slice rook.stl --copies 4                # four on one plate
+gooslicer slice a.stl b.stl c.stl --plate -o plate.goo   # several models on one plate
 gooslicer slice bust.stl --hollow 2                # 2 mm walls, two automatic drain holes
 gooslicer slice bust.stl --hollow 2 --drain-holes "12,0,4;-12,0,4" --drain-diameter 2.5
 gooslicer slice model.stl --aa 4                   # anti-aliasing: smoother surfaces

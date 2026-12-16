@@ -17,7 +17,6 @@ A command-line slicer for MSLA resin printers. It targets the Elegoo Mars 5 Ultr
 - GUI or 3D viewer (CLI first; a GUI may come later).
 - Windows / macOS.
 - OBJ / 3MF input.
-- Laying out several models on one plate.
 
 ## 2. Target hardware: Elegoo Mars 5 Ultra
 
@@ -63,6 +62,9 @@ gooslicer send FILE.goo           # (phase 5) Wi-Fi upload
 | `--no-goo` | don't write a print file (previews / checks only) |
 | `--preview DIR` | dump PNG layers + contact sheet |
 | `--preview-layers SPEC` | e.g. `0,10,100-120`, `every:50` (default: contact sheet only) |
+| `--plate` | put all the models on one plate, in one `.goo` (arranged automatically in rows, centered) |
+| `--copies N` | N copies of each model (on one plate per model, or on the shared `--plate`) |
+| `--spacing MM` | gap between models on a plate (default 3) |
 | `--report FILE.json` | write a machine-readable report |
 | `--strict` | exit code 2 if any check finds a problem (islands, suction cups, resin traps) |
 | `-o OUT` | output file, or a directory in batch mode |
@@ -157,7 +159,7 @@ load → repair → transform → place → [hollow + drain holes] → slice →
 
 ### 5.7 Print checks
 Each check gives warnings with the layer range, area and XY position (`checks.py`). Layers are checked as they're sliced; connected regions are found with OpenCV (6× faster than `scipy.ndimage.label` here).
-- **Islands:** a solid region (pixels touching at corners count as connected) in layer `i` with no solid pixel under it in layer `i-1`. Layer 0 sits on the plate. Corner-touching stair-step pixels on sloped edges are therefore *not* islands; UVtools, which reports them, finds 8 one-pixel islands in the Rook where we find none.
+- **Islands:** a solid region (pixels touching at corners count as connected) in layer `i` with no solid pixel under it in layer `i-1`. Layer 0 sits on the plate. Islands under 0.01 mm² (about 30 pixels) are ignored: on a shared plate, models sit at different fractions of a pixel, and isolated stair-step pixels appeared as 1-pixel "islands". Corner-touching stair-step pixels on sloped edges are therefore *not* islands; UVtools, which reports them, finds 8 one-pixel islands in the Rook where we find none.
 - **Cavities:** an empty region inside a layer not connected to the open space around the model. Overlapping cavities in neighbouring layers are one 3D cavity (union-find, kept separate from the "vented" flag so unrelated cavities are never lumped together). A cavity is vented when, in some layer, it lies over open space in the layer above or below.
   - **Suction cup:** sealed off from the vat while some layer was printed (closed below by the model or by the build plate). The vat floor closes it on every peel. A tube standing on the plate is one; a tube raised on legs isn't.
   - **Resin trap:** still sealed when the print ends; liquid resin stays inside.
@@ -238,7 +240,7 @@ Measured on the Rook (1000 layers, 236k triangles): about 19 s without checks, 3
 3. **Daily-driver features:** resin profiles, repair, batch mode, estimates, JSON report, island/suction checks. ✅ *Done 2026-12-15. Resin profile for ELEGOO Standard Grey added (starting point from Elegoo's Rook settings, needs calibrating).*
 4. **Hollowing + drain holes.** ✅ *Done 2026-12-15, checked against UVtools. Not printed yet.*
 5. **Wi-Fi upload:** needs research into the Mars 5 Ultra's network protocol (probably Elegoo/Chitu SDCP over WebSocket, but not confirmed).
-6. **Later:** supports, multiple models per plate, GUI. *Anti-aliasing done 2026-12-15 (not printed yet).*
+6. **Later:** supports, GUI. *Multiple models per plate done 2026-12-15 (shelf packing of bounding rectangles; a part is turned 90° if that makes it fit).* *Anti-aliasing done 2026-12-15 (not printed yet).*
 
 ## 10. Open questions
 
