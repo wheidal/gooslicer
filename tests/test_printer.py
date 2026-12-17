@@ -49,6 +49,20 @@ def test_status_upload_start_pause_stop(fake, tmp_path):
         assert fake.files == {}
 
 
+def test_waits_while_the_printer_takes_in_a_file(fake, tmp_path):
+    """The real printer says "receiving a file" for seconds after an upload:
+    the next upload, or starting the file just sent, waits for it."""
+    a, b = tmp_path / "a.goo", tmp_path / "b.goo"
+    a.write_bytes(b"a" * 1000)
+    b.write_bytes(b"b" * 1000)
+    with connect(fake) as p:
+        p.upload(a)
+        assert fake.machine == 2
+        p.upload(b)
+        p.start("b.goo")
+    assert set(fake.files) >= {"a.goo", "b.goo"} and fake.printing.endswith("b.goo")
+
+
 def test_start_a_missing_file_says_so(fake):
     with connect(fake) as p, pytest.raises(pr.PrinterError, match="file not found"):
         p.start("nothing.goo")
@@ -104,7 +118,7 @@ def test_cli_send_and_start(remembered, tmp_path, capsys):
     # without a terminal it isn't started unless --yes
     assert main(["printer", "send", str(goo), "--start"]) == 0
     out = capsys.readouterr()
-    assert "sent        cube.goo" in out.out and "not started" in out.out and remembered.machine == 0
+    assert "sent        cube.goo" in out.out and "not started" in out.out and remembered.machine != 1
     assert main(["printer", "start", "cube.goo", "--yes"]) == 0
     assert remembered.printing == "cube.goo"
     assert main(["printer", "stop"]) == 0  # asks: not stopped without a terminal

@@ -139,6 +139,9 @@ class FakePrinter:
                     ok = hashlib.md5(f["data"]).hexdigest() == fields["S-File-MD5"]
                     if ok:
                         fake.files[filename] = bytes(f["data"])
+                        # like the real printer: "receiving a file" for a moment after
+                        fake.machine = 2
+                        threading.Timer(0.6, lambda: setattr(fake, "machine", 0)).start()
                 reply = json.dumps({"code": "000000" if ok else "error", "messages": None, "data": {},
                                     "success": ok}).encode()
                 self.send_response(200)

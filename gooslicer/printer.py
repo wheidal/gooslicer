@@ -41,6 +41,8 @@ FILE_LIST, DELETE_FILES = 258, 259
 HISTORY = 320
 VIDEO = 386
 
+RECEIVING = 2
+RECEIVING_WAIT_S = 30.0
 MACHINE_STATES = {0: "idle", 1: "printing", 2: "receiving a file", 3: "testing exposure", 4: "testing devices"}
 PRINT_STATES = {0: "idle", 1: "homing", 2: "lowering", 3: "exposing", 4: "lifting", 5: "pausing",
                 6: "paused", 7: "stopping", 8: "stopped", 9: "finished", 10: "checking the file"}
@@ -258,10 +260,20 @@ class Printer:
         r = self._ok(self.request(FILE_LIST, {"Url": folder}), "listing files")
         return r.get("FileList", [])
 
+    def ready(self, wait_s: float = RECEIVING_WAIT_S) -> Status:
+        """The status once the printer is done taking in a file: it says
+        "receiving a file" for several seconds after an upload has finished."""
+        deadline = time.monotonic() + wait_s
+        st = self.status()
+        while st.machine == RECEIVING and time.monotonic() < deadline:
+            time.sleep(1.0)
+            st = self.status()
+        return st
+
     # changing things
     def start(self, filename: str, start_layer: int = 0) -> None:
         """Start printing a file in the printer's memory (as files() names it, or a bare name)."""
-        if self.status().busy:
+        if self.ready().busy:
             raise PrinterError(f"the printer is busy: {self.last_status.describe()}")
         path = filename if filename.startswith("/") else f"/local/{filename}"
         self._ok(self.request(START, {"Filename": path, "StartLayer": start_layer}), "starting the print")
@@ -289,7 +301,7 @@ class Printer:
 
     def upload(self, path: Path, progress: Callable[[int, int], None] | None = None) -> str:
         """Send a print file to the printer's memory; returns the name it's stored under."""
-        st = self.status()
+        st = self.ready()
         if st.busy:
             raise PrinterError(f"the printer is busy: {st.describe()}")
         return upload(self.address, path, progress, self.http_port)
