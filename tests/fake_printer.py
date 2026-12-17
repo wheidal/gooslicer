@@ -30,9 +30,16 @@ ATTRIBUTES = {
     "ReleaseFilmMax": 60000, "CameraStatus": 1, "RemainingMemory": 6775373824,
     "TLPNoCapPos": 50, "TLPStartCapPos": 30, "TLPInterLayers": 10,
 }
-HISTORY = [{
+HISTORY = [{  # newest first, as the real printer lists them
+    "TaskName": "/media/mmcblk0p3/calibration-2.6s.goo", "BeginTime": 1797515402, "EndTime": 1797516822,
+    "TaskStatus": 2, "AlreadyPrintLayer": 412, "TaskId": "task-0002", "ErrorStatusReason": 8,
+    "TimeLapseVideoStatus": 0, "TimeLapseVideoUrl": "",
+    "SliceInformation": {"layer_height": 0.05, "total_layer_numbers": 1000, "volume": 11.7,
+                         "normal_layer_exposure_time": 2500, "bottom_layer_exposure_time": 32000,
+                         "bottom_layer_numbers": 2, "print_time": 5881},
+}, {
     "TaskName": "/media/sda1/Printing Test//ROOK.goo", "BeginTime": 1797463742, "EndTime": 1797471672,
-    "TaskStatus": 2, "AlreadyPrintLayer": 412, "TaskId": "task-0001", "ErrorStatusReason": 8,
+    "TaskStatus": 1, "AlreadyPrintLayer": 1000, "TaskId": "task-0001", "ErrorStatusReason": 0,
     "TimeLapseVideoStatus": 0, "TimeLapseVideoUrl": "",
     "SliceInformation": {"layer_height": 0.05, "total_layer_numbers": 1000, "volume": 11.7,
                          "normal_layer_exposure_time": 2500, "bottom_layer_exposure_time": 32000,

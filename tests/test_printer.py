@@ -141,7 +141,7 @@ def test_status_details(remembered, capsys):
     assert "Mars 5 Ultra (ELEGOO)" in out and "V1.5.1, SDCP V3.0.0" in out
     assert "force sensor" in out and "calibration failed" in out and "tilt motor" in out
     assert "release film" in out and "6.8 GB" in out and "0 open of 2 allowed" in out
-    assert "ROOK.goo (on the USB stick)" in out and "failed, 412 of 1000 layers" in out
+    assert "calibration-2.6s.goo (on the printer's memory)" in out and "failed, 412 of 1000 layers" in out
     assert "the model came off the plate" in out and "2.5 s exposure (32 s for 2 bottom layers)" in out
 
 

@@ -260,7 +260,7 @@ class Printer:
         return self.last_attributes or {}
 
     def history(self) -> list[str]:
-        """The task ids of past prints, oldest first."""
+        """The task ids of past prints (the Mars 5 Ultra lists the newest first)."""
         r = self._ok(self.request(HISTORY), "reading the print history")
         return list(r.get("HistoryData") or [])
 
@@ -273,8 +273,9 @@ class Printer:
 
     def last_print(self) -> dict | None:
         ids = self.history()
-        found = self.tasks(ids[-1:])
-        return found[0] if found else None
+        # the spec doesn't say which end is newest: ask for both ends, keep the later
+        found = self.tasks(list(dict.fromkeys(ids[:1] + ids[-1:])))
+        return max(found, key=lambda t: t.get("BeginTime") or 0) if found else None
 
     def files(self, folder: str = "/local/") -> list[dict]:
         r = self._ok(self.request(FILE_LIST, {"Url": folder}), "listing files")
