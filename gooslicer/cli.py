@@ -203,6 +203,38 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--remove", action="store_true", help="take the launcher and icon out again")
     d.add_argument("--no-defaults", action="store_true",
                    help="don't make it the app that opens model files")
+    pr = sub.add_parser("printer", help="the printer over the network: status, send, start, camera",
+                        description="Talks to the printer over the network (Elegoo's SDCP). Set it up once "
+                        "with `printer find`. Nothing starts or stops a print without asking first.")
+    prs = pr.add_subparsers(dest="printer_command")
+    pf = prs.add_parser("find", help="look for printers on the network and remember the one found")
+    pf.add_argument("address", nargs="?", help="ask this address only")
+    pu = prs.add_parser("use", help="remember the printer at this address")
+    pu.add_argument("address")
+    pst = prs.add_parser("status", help="what the printer is doing (the default)")
+    pst.add_argument("--watch", action="store_true", help="keep showing it until Ctrl+C")
+    pfl = prs.add_parser("files", help="the print files in the printer's memory")
+    pfl.add_argument("--usb", action="store_true", help="the USB stick's files instead")
+    psd = prs.add_parser("send", help="send print files to the printer's memory")
+    psd.add_argument("files", nargs="+", type=Path, metavar="FILE.goo")
+    psd.add_argument("--start", action="store_true", help="then start printing the (last) file")
+    pss = prs.add_parser("start", help="start printing a file in the printer's memory")
+    pss.add_argument("name", metavar="NAME.goo")
+    for p_ in (psd, pss):
+        p_.add_argument("--yes", action="store_true", help="don't ask before starting")
+    prs.add_parser("pause", help="pause the print")
+    prs.add_parser("resume", help="carry on after a pause")
+    pso = prs.add_parser("stop", help="stop the print (it can't be resumed)")
+    pso.add_argument("--yes", action="store_true", help="don't ask first")
+    pdl = prs.add_parser("delete", help="delete files from the printer's memory")
+    pdl.add_argument("names", nargs="+", metavar="NAME.goo")
+    pcm = prs.add_parser("camera", help="turn the camera on and show its address")
+    pcm.add_argument("--snapshot", type=Path, metavar="FILE.jpg", help="save one picture from it")
+    for p_ in (pst, pfl, psd, pss, pso, pdl, pcm):
+        p_.add_argument("--printer-ip", metavar="ADDRESS", help="this printer instead of the remembered one")
+    for name in ("pause", "resume"):
+        prs.choices[name].add_argument("--printer-ip", metavar="ADDRESS",
+                                       help="this printer instead of the remembered one")
     g = sub.add_parser("gui", help="open the goo slicer window")
     g.add_argument("models", nargs="*", type=Path, metavar="MODEL.stl")
     g.add_argument("--light", action="store_true", help="the light theme instead of the dark one")
@@ -711,6 +743,124 @@ def send_to_usb(files: list[Path], where: str | None, eject_after: bool) -> int:
     return 0
 
 
+def confirm(question: str, yes: bool) -> bool:
+    """Ask on the terminal; without one, only --yes says yes."""
+    if yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{question} Not asked (no terminal): add --yes.", file=sys.stderr)
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+START_QUESTION = ("Start printing {name} now? Check first: the plate is fitted and tightened, the vat "
+                  "has enough resin, the lid is on.")
+
+
+def cmd_printer(args: argparse.Namespace) -> int:
+    from . import printer as pr
+
+    what = args.printer_command or "status"
+    try:
+        if what == "find":
+            found = pr.discover(args.address or "255.255.255.255")
+            for f in found:
+                print(f"found       {f.describe()}")
+            if not found:
+                print("no printer answered: is it on, and on the same network?", file=sys.stderr)
+                return 1
+            if len(found) > 1:
+                print("several printers: remember one with `gooslicer printer use ADDRESS`")
+                return 0
+            print(f"remembered  in {pr.remember(found[0])}")
+            return 0
+        if what == "use":
+            found = pr.discover(args.address)
+            if not found:
+                print(f"error: no printer answers at {args.address}", file=sys.stderr)
+                return 1
+            print(f"found       {found[0].describe()}\nremembered  in {pr.remember(found[0])}")
+            return 0
+        with pr.connect_remembered(getattr(args, "printer_ip", None)) as p:
+            if what == "status":
+                while True:
+                    st = p.status()
+                    temp = f", UV light {st.uv_temp_c:.0f} °C" if st.uv_temp_c is not None else ""
+                    print(f"{time.strftime('%H:%M:%S')}  {st.describe()}{temp}", flush=True)
+                    if not args.watch:
+                        return 0
+                    time.sleep(5)
+            if what == "files":
+                for f in p.files("/usb/" if args.usb else "/local/"):
+                    name = f.get("name", "?").replace("//", "/")
+                    print(name + ("/" if f.get("type") == 0 else ""))
+                return 0
+            if what == "send":
+                missing = [f for f in args.files if not f.is_file()]
+                if missing:
+                    print(f"error: not found: {', '.join(map(str, missing))}", file=sys.stderr)
+                    return 1
+                name = None
+                for f in args.files:
+                    def progress(done, total, f=f):
+                        print(f"\rsending     {f.name}: {100 * done // max(total, 1)} %", end="", flush=True)
+                    name = p.upload(f, progress)
+                    print(f"\rsent        {f.name} to the printer's memory      ")
+                    try:
+                        from . import printlog
+                        e = printlog.add(f)
+                        print(f"logged      print #{e.id}; afterwards: gooslicer log result {e.id} good|partial|failed")
+                    except Exception as err:  # the log is a convenience
+                        print(f"warning     not logged ({err})", file=sys.stderr)
+                if args.start and name:
+                    if not confirm(START_QUESTION.format(name=name), args.yes):
+                        print(f"not started; later: gooslicer printer start {name}")
+                        return 0
+                    p.start(name)
+                    print(f"started     {name}")
+                return 0
+            if what == "start":
+                if not confirm(START_QUESTION.format(name=args.name), args.yes):
+                    return 0
+                p.start(args.name)
+                print(f"started     {args.name}")
+                return 0
+            if what == "pause":
+                p.pause()
+                print("pausing")
+                return 0
+            if what == "resume":
+                p.resume()
+                print("resuming")
+                return 0
+            if what == "stop":
+                st = p.status()
+                if not st.busy:
+                    print("the printer isn't printing")
+                    return 0
+                if not confirm(f"Stop {st.filename}? A stopped print can't be resumed.", args.yes):
+                    return 0
+                p.stop()
+                print("stopping")
+                return 0
+            if what == "delete":
+                p.delete(args.names)
+                print(f"deleted     {', '.join(args.names)}")
+                return 0
+            if what == "camera":
+                url = p.camera_url()
+                print(f"camera      {url}  (open it in a browser or a video player)")
+                if args.snapshot:
+                    from .camera import snapshot
+                    snapshot(url, args.snapshot)
+                    print(f"saved       {args.snapshot}")
+                return 0
+    except pr.PrinterError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_usb(args: argparse.Namespace) -> int:
     from . import usb
 
@@ -835,6 +985,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_calibrate(args)
         if args.command == "log":
             return cmd_log(args)
+        if args.command == "printer":
+            return cmd_printer(args)
         if args.command == "desktop":
             from .desktop import install, remove
             for line in (remove() if args.remove else install(not args.no_defaults)):

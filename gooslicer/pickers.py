@@ -91,3 +91,60 @@ def pick(root, kind: str, title: str, done: Callable[[list[str]], None],
         else:  # the picker failed: Tk's own
             done(_tk(kind, title, filters, start))
     root.after(100, poll)
+
+
+def message_command(tool: str, kind: str, title: str, text: str) -> list[str]:
+    """A message box's command line. kind: "error" or "info"."""
+    if tool == "zenity":
+        return ["zenity", f"--{kind}", f"--title={title}", f"--text={text}", "--no-markup", "--width=420"]
+    return ["kdialog", "--title", title, "--error" if kind == "error" else "--msgbox", text]
+
+
+def message(root, kind: str, text: str, title: str = "goo slicer", parent=None) -> None:
+    """Show an error or a note in the desktop's own message box (Tk's without one).
+    Doesn't wait: the window carries on, and the box goes away when it's closed."""
+    tool = _tool()
+    if tool is not None:
+        try:
+            proc = subprocess.Popen(message_command(tool, kind, title, text),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            proc = None
+        if proc is not None:
+            def reap() -> None:  # collect the finished process
+                if proc.poll() is None:
+                    root.after(200, reap)
+            root.after(200, reap)
+            return
+    from tkinter import messagebox
+    show = messagebox.showerror if kind == "error" else messagebox.showinfo
+    show(title, text, **({"parent": parent} if parent is not None else {}))
+
+
+def question_command(tool: str, title: str, text: str, yes: str, no: str) -> list[str]:
+    if tool == "zenity":
+        return ["zenity", "--question", f"--title={title}", f"--text={text}", "--no-markup", "--width=460",
+                f"--ok-label={yes}", f"--cancel-label={no}"]
+    return ["kdialog", "--title", title, "--yes-label", yes, "--no-label", no, "--yesno", text]
+
+
+def question(root, text: str, done: Callable[[bool], None], yes: str = "Yes", no: str = "No",
+             title: str = "goo slicer") -> None:
+    """Ask yes or no in the desktop's own box; calls done(True) only for yes."""
+    tool = _tool()
+    if tool is not None:
+        try:
+            proc = subprocess.Popen(question_command(tool, title, text, yes, no),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            proc = None
+        if proc is not None:
+            def poll() -> None:
+                if proc.poll() is None:
+                    root.after(100, poll)
+                else:
+                    done(proc.returncode == 0)
+            root.after(100, poll)
+            return
+    from tkinter import messagebox
+    done(bool(messagebox.askyesno(title, text)))

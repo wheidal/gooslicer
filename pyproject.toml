@@ -17,6 +17,7 @@ dependencies = [
     "PyMCubes",
     "moderngl",
     "sv-ttk",
+    "websockets>=13",
 ]
 
 [project.scripts]

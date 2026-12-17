@@ -1,0 +1,98 @@
+import pytest
+
+from gooslicer import printer as pr
+from gooslicer.camera import frame
+from gooslicer.cli import main
+
+from fake_printer import JPEG, MB, FakePrinter
+
+
+@pytest.fixture
+def fake():
+    f = FakePrinter()
+    yield f
+    f.close()
+
+
+def connect(fake):
+    return pr.Printer("127.0.0.1", MB, port=fake.port, http_port=fake.http_port, timeout=3)
+
+
+def test_discovery(fake):
+    found = pr.discover("127.0.0.1", timeout=1, port=fake.udp_port)
+    assert len(found) == 1 and found[0].mainboard_id == MB and "Mars 5 Ultra" in found[0].describe()
+
+
+def test_status_upload_start_pause_stop(fake, tmp_path):
+    goo = tmp_path / "part.goo"
+    goo.write_bytes(bytes(range(256)) * 9000)  # over two upload chunks
+    seen = []
+    with connect(fake) as p:
+        assert not p.status().busy and p.status().describe() == "idle"
+        assert p.upload(goo, lambda d, t: seen.append(d)) == "part.goo"
+        assert fake.files["part.goo"] == goo.read_bytes()
+        assert seen[-1] == goo.stat().st_size and len(seen) == 3
+        assert [f["name"] for f in p.files()] == ["/local/part.goo"]
+        p.start("part.goo")
+        st = p.status()
+        assert st.busy and "printing part.goo: layer 10 of 100, 9 min left" in st.describe()
+        with pytest.raises(pr.PrinterError, match="busy"):
+            p.start("part.goo")  # not twice
+        with pytest.raises(pr.PrinterError, match="busy"):
+            p.upload(goo)  # nothing is sent while it prints
+        p.pause()
+        assert fake.print_state == 6
+        p.resume()
+        p.stop()
+        assert not p.status().busy
+        p.delete(["part.goo"])
+        assert fake.files == {}
+
+
+def test_start_a_missing_file_says_so(fake):
+    with connect(fake) as p, pytest.raises(pr.PrinterError, match="file not found"):
+        p.start("nothing.goo")
+
+
+def test_camera(fake):
+    with connect(fake) as p:
+        url = p.camera_url()
+    assert frame(url) == JPEG
+
+
+def test_no_printer_set_up():
+    with pytest.raises(pr.PrinterError, match="printer find"):
+        pr.connect_remembered()
+
+
+@pytest.fixture
+def remembered(fake, tmp_path):
+    path = pr.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'address = "127.0.0.1"\nmainboard_id = "{MB}"\nport = {fake.port}\n'
+                    f'http_port = {fake.http_port}\n')
+    return fake
+
+
+def test_cli_send_and_start(remembered, tmp_path, capsys):
+    goo = tmp_path / "cube.goo"
+    goo.write_bytes(b"x" * 1000)
+    assert main(["printer", "status"]) == 0
+    assert "idle" in capsys.readouterr().out
+    # without a terminal it isn't started unless --yes
+    assert main(["printer", "send", str(goo), "--start"]) == 0
+    out = capsys.readouterr()
+    assert "sent        cube.goo" in out.out and "not started" in out.out and remembered.machine == 0
+    assert main(["printer", "start", "cube.goo", "--yes"]) == 0
+    assert remembered.printing == "cube.goo"
+    assert main(["printer", "stop"]) == 0  # asks: not stopped without a terminal
+    assert remembered.machine == 1
+    assert main(["printer", "stop", "--yes"]) == 0 and remembered.machine == 0
+    assert main(["printer", "files"]) == 0
+    assert "/local/cube.goo" in capsys.readouterr().out
+
+
+def test_cli_camera_snapshot(remembered, tmp_path):
+    shot = tmp_path / "shot.jpg"
+    assert main(["printer", "camera", "--snapshot", str(shot)]) == 0
+    assert shot.read_bytes() == JPEG

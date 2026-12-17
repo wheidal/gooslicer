@@ -38,7 +38,7 @@ Printer data lives in `printers/mars5ultra.toml`, not in the code.
 gooslicer slice MODEL.stl [MODEL2.stl ...] -p mars5ultra -r <resin-profile> [options] [-o OUT]
 gooslicer info FILE.goo           # print header + summary of an existing .goo
 gooslicer profiles                # list printer & resin profiles
-gooslicer send FILE.goo           # (phase 5) Wi-Fi upload
+gooslicer printer send FILE.goo   # network upload (SDCP), see §9 phase 5
 ```
 
 `slice` options (first draft):
@@ -359,7 +359,7 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 2. **GOO output:** writer, `info` command, UVtools check, first test print. 🟡 *Writer and `info` done 2026-12-15. Elegoo's `ROOK.stl` slices to 1000 layers with the same header settings and per-layer exposures as their `ROOK.goo`; 0.45% of pixels differ, all at edges. UVtools 7.2.1 check done the same day: `uvtoolscmd compare` finds all print settings identical to Elegoo's file except resin weight (12.8787 vs 12.8782 g), plus `IdleMilliseconds`, a UVtools timing value that also differs when a file is compared with itself. `print-issues` finds the same 17 overhangs, and fewer islands (8 vs 19) and resin traps (6 vs 61) than CHITUBOX's file. Still to do: **a look through it in the UVtools window, then a test print**.*
 3. **Daily-driver features:** resin profiles, repair, batch mode, estimates, JSON report, island/suction checks. ✅ *Done 2026-12-15. Resin profile for ELEGOO Standard Grey added (starting point from Elegoo's Rook settings, needs calibrating).*
 4. **Hollowing + drain holes.** ✅ *Done 2026-12-15, checked against UVtools. Not printed yet.*
-5. **Wi-Fi upload:** needs research into the Mars 5 Ultra's network protocol (probably Elegoo/Chitu SDCP over WebSocket, but not confirmed).
+5. **Wi-Fi upload:** ✅ *Done 2026-12-16 (`gooslicer printer`, and Send to printer in the window). The printer (firmware V1.5.1) speaks SDCP V3.0.0: UDP discovery on port 3000 ("M99999"), a WebSocket at ws://ADDRESS:3030/websocket for commands (status 0, attributes 1, start 128, pause 129, stop 130, resume 131, file list 258, delete 259, camera 386), and chunked multipart upload to http://ADDRESS:3030/uploadFile/upload. Status, attributes and the file lists were checked against the real printer while it printed; upload, start, pause, stop and the camera only against a pretend printer in the tests, so far. The printer reports its size as 218.88x128.88x220 mm, not the real build volume.*
 6. **Later:** *Supports, first version, done 2026-12-15 (see §7). GUI done 2026-12-15: `gooslicer gui` (Tkinter, no extra dependencies): models, settings, hollowing and supports, slicing on a background thread with progress and log, a layer viewer for any .goo (arrow keys step layers, zoom to model), and Open in UVtools. The window builds the same argument list as the CLI, so options are checked in one place.* *Multiple models per plate done 2026-12-15. Packing uses real outlines: footprints are drawn on a 0.5 mm grid at four quarter turns. Parts are placed largest first where the footprint grown by the spacing is free, at the spot that keeps the layout's bounding box smallest, starting in a corner; the layout is then centered. Three 60 mm L-shapes interlock on the 153 mm plate. 8 Rooks: 3 s.* *Window additions: Calibration prints button, compensation fields, orient/raft/bracing/branching switches.* *Anti-aliasing done 2026-12-15 (not printed yet).*
 
 ## 10. Open questions
@@ -371,5 +371,5 @@ Measured on the Rook (1000 layers, 236k triangles, 16-core machine), 2026-12-15:
 - [x] GOO checksum (per layer) and preview sizes (116², 290²).
 - [x] Default resin profiles: no resin chosen yet. Ship one profile marked as a **placeholder**, and replace its values with Elegoo's published Mars 5 Ultra settings for the resin you actually use.
 - [x] Reference file: Elegoo's USB drive files (`ROOK.goo` + `ROOK.stl`), downloaded from Elegoo's site into `reference/` (git-ignored).
-- [ ] Wi-Fi protocol and firmware version on your printer.
+- [x] Wi-Fi protocol and firmware version on your printer: SDCP V3.0.0, firmware V1.5.1.
 - [ ] Is there an existing open-source slicer we should study? [mslicer](https://github.com/connorslade/mslicer) (Rust) already supports GOO. It's useful as a reference, and worth a look in case it already does what you need.

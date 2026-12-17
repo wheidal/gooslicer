@@ -53,6 +53,9 @@ gooslicer slice part.stl --supports --orient --branching   # choose the orientat
 gooslicer gui part.stl                             # the window: 3D preview, support editing, slicing, layers
 gooslicer slice part.stl --to-usb --eject          # copy the .goo to the USB stick, then eject it
 gooslicer usb                                      # list USB drives; `gooslicer usb a.goo --eject` copies
+gooslicer printer find                             # find the printer on the network, once
+gooslicer printer send a.goo --start               # send it over the network, then start (asks first)
+gooslicer printer status --watch                   # layer, time left; also: files, pause, resume, stop, camera
 gooslicer watch ~/prints --supports --to-usb       # slice every model saved into a folder
 gooslicer desktop                                  # add goo slicer to the app menu; open STL/3MF files with it
 gooslicer slice big.stl --split                    # too big: cut into pieces with pegs (STLs saved too)

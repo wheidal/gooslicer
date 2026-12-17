@@ -126,14 +126,33 @@ these notes are how you find out what works. The list is kept in
 
 ## Getting the print to the printer
 
-The Mars 5 Ultra prints from a USB stick. After slicing:
+**Over the network.** With the printer on your network, **Send to printer** sends
+the open `.goo` file (the one just sliced, or one opened with **Open .goo...**). The
+first time, it finds the printer by itself. When the file is there it asks whether
+to start printing; check the plate, the resin and the lid first. Under the button
+the window shows what the printer is doing: the layer, the time left, or idle.
+
+From the command line:
+
+```sh
+gooslicer printer find                 # once: finds the printer and remembers it
+gooslicer printer send print.goo       # into the printer's memory (add --start to start it)
+gooslicer printer status --watch       # what it's doing, every 5 seconds
+gooslicer printer pause / resume / stop
+gooslicer printer camera --snapshot now.jpg   # a picture from the printer's camera
+```
+
+Nothing starts or stops a print without asking, and nothing is sent while the
+printer is busy.
+
+**By USB stick.** After slicing:
 
 ```sh
 gooslicer usb print.goo --eject      # copies it to the stick and ejects it safely
 ```
 
 Or copy the `.goo` file to the stick yourself. gooslicer keeps a note of every file
-sent this way, so **How did it go?** can offer it later.
+sent either way, so **How did it go?** can offer it later.
 
 ## On the command line
 

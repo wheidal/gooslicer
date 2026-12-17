@@ -317,7 +317,7 @@ def apply_theme(root, theme: str) -> dict:
 def run(models: list[str] | None = None, theme: str = "dark") -> int:
     import os
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import ttk
     from PIL import Image, ImageTk
 
     from .cli import build_parser, cmd_calibrate, cmd_slice, plan_jobs
@@ -326,7 +326,8 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
     from .job import SupportEdits, frame_of, prepare
     from .mesh import FORMATS, load_mesh
     from .gpu_render import Renderer
-    from .pickers import pick
+    from .cli import START_QUESTION
+    from .pickers import message, pick, question
     from .render import BASE_COLOR, SUPPORT_COLOR
     from .supports import generate as generate_supports
 
@@ -457,6 +458,14 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
     howto_btn.pack(side="left", padx=(4, 0))
     progress = ttk.Progressbar(act, mode="determinate", maximum=1.0)
     progress.pack(side="left", fill="x", expand=True, padx=8)
+    pbar = ttk.Frame(left)
+    pbar.pack(fill="x", pady=(8, 0))
+    send_btn = ttk.Button(pbar, text="Send to printer")
+    send_btn.pack(side="left", anchor="n")
+    printer_var = tk.StringVar(value="")
+    printer_label = ttk.Label(left, textvariable=printer_var, foreground="gray", justify="left")
+    printer_label.pack(fill="x", pady=(4, 0))
+    left.bind("<Configure>", lambda e: printer_label.configure(wraplength=max(100, e.width - 20)), add="+")
 
 
     title = ttk.Label(right, text="", font="TkHeadingFont")
@@ -675,7 +684,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
             o = current_options()
             argv = options_to_argv(o)
         except ValueError as e:
-            messagebox.showerror("goo slicer", str(e))
+            message(root, "error", str(e))
             return
         sel = model_list.curselection()
         selected = opts.models[sel[0]] if sel else None
@@ -953,7 +962,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
             path = _find("resins", base)
             current = read_values(path.read_text())
         except Exception as e:  # show any problem with the file
-            messagebox.showerror("goo slicer", str(e))
+            message(root, "error", str(e))
             return
         win = tk.Toplevel(root)
         win.title(f"Resin profile: {base}")
@@ -984,7 +993,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
             try:
                 dest = save_resin(base, name_var.get().strip(), {k: var.get() for k, var in fields.items()})
             except Exception as e:  # bad values: say which, keep the dialog open
-                messagebox.showerror("goo slicer", str(e), parent=win)
+                message(root, "error", str(e), parent=win)
                 return
             names = list(list_profiles("resins"))
             resin_box.configure(values=names)
@@ -1008,8 +1017,8 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
         if open_file_path and not any(e.file == open_file_path for e in entries):
             choices.insert(0, (None, f"{Path(open_file_path).name} (the open file; not logged yet)"))
         if not choices:
-            messagebox.showinfo("goo slicer", "Nothing to record yet: open or slice a .goo file, or copy one "
-                                              "to the USB stick (it's logged then).")
+            message(root, "info", "Nothing to record yet: open or slice a .goo file, or copy one "
+                                       "to the USB stick (it's logged then).")
             return
         win = tk.Toplevel(root)
         win.title("How did the print go?")
@@ -1040,7 +1049,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
                     entry = printlog.add(Path(open_file_path))
                 e = printlog.record(str(entry.id), result.get(), t, note.get().strip())
             except Exception as err:  # bad number, unreadable file: say so, keep the dialog
-                messagebox.showerror("goo slicer", str(err), parent=win)
+                message(root, "error", str(err), parent=win)
                 return
             write_log(f"logged: {e.describe()}\n")
             for line in printlog.summary(printlog.read()):
@@ -1058,7 +1067,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
         try:
             lf = LayerFile(path)
         except (goo.GooError, OSError) as e:
-            messagebox.showerror("goo slicer", f"Can't open {path}:\n{e}")
+            message(root, "error", f"Can't open {path}:\n{e}")
             return
         state["file"] = lf
         state["mode"] = "layers"
@@ -1144,7 +1153,7 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
                 edits.save(path)
                 argv += ["--support-edits", str(path)]
         except (ValueError, OSError) as e:
-            messagebox.showerror("goo slicer", str(e))
+            message(root, "error", str(e))
             return
         set_busy(True)
         progress["value"] = 0
@@ -1196,9 +1205,107 @@ def run(models: list[str] | None = None, theme: str = "dark") -> int:
     canvas.bind("<Configure>", redraw)
     root.after(50, poll)
     root.after(200, refresh_models)
+    # ---- the printer over the network ------------------------------------
+    from . import printer as pr
+    stopping = threading.Event()
+
+    def watch_printer() -> None:
+        """Every few seconds, what the printer is doing (a short connection each time)."""
+        while not stopping.is_set():
+            if pr.remembered() is None:
+                state["printer_text"] = "Printer: not set up yet (Send to printer looks for it)"
+            else:
+                try:
+                    with pr.connect_remembered() as p:
+                        st = p.status()
+                    state["printer_text"] = f"Printer: {st.describe()}"
+                except Exception as e:  # off, asleep, another network: just say so
+                    state["printer_text"] = f"Printer: not reachable ({e})"
+            stopping.wait(5)
+
+    def show_printer() -> None:
+        sending = state.get("send_progress")
+        text = state.get("printer_text", "")
+        if sending is not None:
+            text = f"Sending {sending[0]}: {sending[1]:.0%}"
+        if printer_var.get() != text:
+            printer_var.set(text)
+        result = state.pop("printer_result", None)
+        if result is not None:
+            handle_printer_result(*result)
+        root.after(500, show_printer)
+
+    def in_background(job) -> None:
+        def run_job() -> None:
+            try:
+                state["printer_result"] = job()
+            except Exception as e:  # any network or printer problem: say it in the window
+                state["printer_result"] = ("error", str(e))
+            finally:
+                state["send_progress"] = None
+        threading.Thread(target=run_job, daemon=True).start()
+
+    def send_to_printer() -> None:
+        lf = state["file"]
+        if lf is None:
+            message(root, "info", "Slice a model or open a .goo file first: the open file is what's sent.")
+            return
+        if state.get("send_progress") is not None:
+            return
+        path = Path(lf.path)
+        state["send_progress"] = (path.name, 0.0)
+
+        def job():
+            if pr.remembered() is None:
+                found = pr.discover()
+                if not found:
+                    raise pr.PrinterError("no printer found on the network: is it on? "
+                                          "(or: gooslicer printer use ADDRESS)")
+                if len(found) > 1:
+                    raise pr.PrinterError("several printers found: choose one with "
+                                          "gooslicer printer use ADDRESS")
+                pr.remember(found[0])
+            with pr.connect_remembered() as p:
+                name = p.upload(path, lambda d, t: state.update(send_progress=(path.name, d / max(t, 1))))
+            try:
+                from . import printlog
+                entry = printlog.add(path)
+                logged = f" (print #{entry.id} in the log)"
+            except Exception:  # the log is a convenience
+                logged = ""
+            return ("sent", name, logged)
+        write_log(f"sending {path.name} to the printer...\n")
+        in_background(job)
+
+    def handle_printer_result(kind, value, extra="") -> None:
+        if kind == "error":
+            write_log(f"printer: {value}\n")
+            message(root, "error", value)
+        elif kind == "sent":
+            write_log(f"sent {value} to the printer{extra}\n")
+
+            def answer(yes: bool) -> None:
+                if not yes:
+                    write_log(f"not started; it's in the printer's memory as {value}\n")
+                    return
+
+                def job():
+                    with pr.connect_remembered() as p:
+                        p.start(value)
+                    return ("started", value)
+                in_background(job)
+            question(root, START_QUESTION.format(name=value), answer, yes="Start printing", no="Not now")
+        elif kind == "started":
+            write_log(f"started printing {value}\n")
+
+    send_btn.configure(command=send_to_printer)
+    threading.Thread(target=watch_printer, daemon=True).start()
+    show_printer()
+
     write_log(f"3D view: {renderer.name}\n")
     if not smooth_fonts(root):
         write_log(SMOOTH_FONT_HINT)
     root.mainloop()
+    stopping.set()
     renderer.release()
     return 0
