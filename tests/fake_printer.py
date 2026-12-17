@@ -16,6 +16,30 @@ MB = "fakeboard0001"
 JPEG = b"\xff\xd8\xff\xe0fakejpeg\xff\xd9"
 
 
+# as the real Mars 5 Ultra (firmware V1.5.1) sends them
+ATTRIBUTES = {
+    "Name": "Mars 5 Ultra", "MachineName": "Mars 5 Ultra", "BrandName": "ELEGOO",
+    "ProtocolVersion": "V3.0.0", "FirmwareVersion": "V1.5.1", "Resolution": "8520x4320",
+    "XYZsize": "218.88x128.88x220", "MainboardIP": "127.0.0.1", "MainboardID": MB, "SDCPStatus": 0,
+    "MaximumCloudSDCPSercicesAllowed": 0, "NumberOfCloudSDCPServicesConnected": 0,
+    "NumberOfVideoStreamConnected": 0, "MaximumVideoStreamAllowed": 2, "NetworkStatus": "wlan",
+    "UsbDiskStatus": 0, "Capabilities": ["FILE_TRANSFER", "PRINT_CONTROL", "VIDEO_STREAM"],
+    "SupportFileType": ["CTB", "GOO"],
+    "DevicesStatus": {"TempSensorStatusOfUVLED": 1, "LCDStatus": 1, "SgStatus": 2, "ZMotorStatus": 1,
+                      "RotateMotorStatus": 1, "RelaseFilmState": 1},
+    "ReleaseFilmMax": 60000, "CameraStatus": 1, "RemainingMemory": 6775373824,
+    "TLPNoCapPos": 50, "TLPStartCapPos": 30, "TLPInterLayers": 10,
+}
+HISTORY = [{
+    "TaskName": "/media/sda1/Printing Test//ROOK.goo", "BeginTime": 1797463742, "EndTime": 1797471672,
+    "TaskStatus": 2, "AlreadyPrintLayer": 412, "TaskId": "task-0001", "ErrorStatusReason": 8,
+    "TimeLapseVideoStatus": 0, "TimeLapseVideoUrl": "",
+    "SliceInformation": {"layer_height": 0.05, "total_layer_numbers": 1000, "volume": 11.7,
+                         "normal_layer_exposure_time": 2500, "bottom_layer_exposure_time": 32000,
+                         "bottom_layer_numbers": 2, "print_time": 5881},
+}]
+
+
 class FakePrinter:
     def __init__(self):
         self.files: dict[str, bytes] = {}
@@ -90,6 +114,10 @@ class FakePrinter:
             elif cmd == 259:
                 for p in data.get("FileList", []):
                     self.files.pop(p.removeprefix("/local/"), None)
+            elif cmd == 320:
+                reply["HistoryData"] = [t["TaskId"] for t in HISTORY]
+            elif cmd == 321:
+                reply["HistoryDetailList"] = [t for t in HISTORY if t["TaskId"] in data.get("Id", [])]
             elif cmd == 386:
                 reply["VideoUrl"] = f"127.0.0.1:{self.http_port}/video"
             ws.send(json.dumps({"Id": "x", "Data": {"Cmd": cmd, "Data": reply, "RequestID": d["RequestID"],
@@ -98,8 +126,7 @@ class FakePrinter:
             if cmd == 0:
                 ws.send(json.dumps(self.status_msg()))
             if cmd == 1:
-                ws.send(json.dumps({"Attributes": {"Name": "Mars 5 Ultra", "MainboardID": MB},
-                                    "Topic": f"sdcp/attributes/{MB}"}))
+                ws.send(json.dumps({"Attributes": ATTRIBUTES, "Topic": f"sdcp/attributes/{MB}"}))
 
     # upload and camera
     def _handler(self):

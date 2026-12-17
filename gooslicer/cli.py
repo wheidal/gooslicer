@@ -213,6 +213,9 @@ def build_parser() -> argparse.ArgumentParser:
     pu.add_argument("address")
     pst = prs.add_parser("status", help="what the printer is doing (the default)")
     pst.add_argument("--watch", action="store_true", help="keep showing it until Ctrl+C")
+    pst.add_argument("--details", action="store_true",
+                     help="everything the printer reports: hardware checks, release film wear, "
+                          "temperatures, storage, camera, the last print")
     pfl = prs.add_parser("files", help="the print files in the printer's memory")
     pfl.add_argument("--usb", action="store_true", help="the USB stick's files instead")
     psd = prs.add_parser("send", help="send print files to the printer's memory")
@@ -782,6 +785,20 @@ def cmd_printer(args: argparse.Namespace) -> int:
             print(f"found       {found[0].describe()}\nremembered  in {pr.remember(found[0])}")
             return 0
         with pr.connect_remembered(getattr(args, "printer_ip", None)) as p:
+            if what == "status" and getattr(args, "details", False):
+                from .printer_info import details, format_details
+                st = p.status()
+                attributes = p.attributes()
+                files = p.files()
+                usb = p.files("/usb/") if attributes.get("UsbDiskStatus") else None
+                try:
+                    last = p.last_print()
+                except pr.PrinterError:
+                    last = None
+                print(format_details(details(st.raw, attributes, files, usb, last)))
+                if not args.watch:
+                    return 0
+                time.sleep(5)
             if what == "status":
                 while True:
                     st = p.status()

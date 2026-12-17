@@ -138,6 +138,8 @@ From the command line:
 gooslicer printer find                 # once: finds the printer and remembers it
 gooslicer printer send print.goo       # into the printer's memory (add --start to start it)
 gooslicer printer status --watch       # what it's doing, every 5 seconds
+gooslicer printer status --details     # everything it reports: hardware checks, release
+                                       # film wear, temperatures, storage, the last print
 gooslicer printer pause / resume / stop
 gooslicer printer camera --snapshot now.jpg   # a picture from the printer's camera
 ```

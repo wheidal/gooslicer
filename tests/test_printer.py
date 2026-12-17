@@ -132,3 +132,28 @@ def test_cli_camera_snapshot(remembered, tmp_path):
     shot = tmp_path / "shot.jpg"
     assert main(["printer", "camera", "--snapshot", str(shot)]) == 0
     assert shot.read_bytes() == JPEG
+
+
+def test_status_details(remembered, capsys):
+    """Everything the printer reports, in words: a faulty sensor, wear, the last print and why it failed."""
+    assert main(["printer", "status", "--details"]) == 0
+    out = capsys.readouterr().out
+    assert "Mars 5 Ultra (ELEGOO)" in out and "V1.5.1, SDCP V3.0.0" in out
+    assert "force sensor" in out and "calibration failed" in out and "tilt motor" in out
+    assert "release film" in out and "6.8 GB" in out and "0 open of 2 allowed" in out
+    assert "ROOK.goo (on the USB stick)" in out and "failed, 412 of 1000 layers" in out
+    assert "the model came off the plate" in out and "2.5 s exposure (32 s for 2 bottom layers)" in out
+
+
+def test_details_keep_what_they_dont_know():
+    from gooslicer.printer_info import details, format_details
+    text = format_details(details(
+        {"CurrentStatus": [1], "ReleaseFilm": 1200, "TempOfBox": 24.5, "TempTargetBox": 30, "NewThing": 7,
+         "PrintInfo": {"Status": 3, "CurrentLayer": 50, "TotalLayer": 200, "CurrentTicks": 600000,
+                       "TotalTicks": 2400000, "Filename": "/local/a.goo", "ErrorNumber": 5}},
+        {"ReleaseFilmMax": 60000, "DevicesStatus": {"ZMotorStatus": 0, "LampStatus": 1}}))
+    assert "a.goo (on the printer's memory)" in text and "50 of 200" in text and "30 min left" in text
+    assert "exposing" in text and "the file is for another printer model" in text
+    assert "24.5 °C, heating to 30 °C" in text and "1,200 of 60,000 lifts (2.0 %)" in text
+    assert "Z motor" in text and "not connected" in text
+    assert "LampStatus" in text and "NewThing" in text

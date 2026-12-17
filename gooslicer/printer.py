@@ -38,7 +38,7 @@ CHUNK = 1024 * 1024
 STATUS, ATTRIBUTES = 0, 1
 START, PAUSE, STOP, RESUME = 128, 129, 130, 131
 FILE_LIST, DELETE_FILES = 258, 259
-HISTORY = 320
+HISTORY, TASK_DETAILS = 320, 321
 VIDEO = 386
 
 RECEIVING = 2
@@ -149,6 +149,9 @@ class Status:
         text = MACHINE_STATES.get(self.machine, f"state {self.machine}")
         if self.machine == 0 and self.print_state == 9 and self.filename:
             text += f" (finished {self.filename})"
+        if self.error:
+            from .printer_info import PRINT_ERRORS
+            text += f", error: {PRINT_ERRORS.get(self.error, f'code {self.error}')}"
         return text
 
 
@@ -255,6 +258,23 @@ class Printer:
     def attributes(self) -> dict:
         self.request(ATTRIBUTES, wait_for="sdcp/attributes/")
         return self.last_attributes or {}
+
+    def history(self) -> list[str]:
+        """The task ids of past prints, oldest first."""
+        r = self._ok(self.request(HISTORY), "reading the print history")
+        return list(r.get("HistoryData") or [])
+
+    def tasks(self, ids: list[str]) -> list[dict]:
+        """Details of past prints: file, times, result, slicing settings."""
+        if not ids:
+            return []
+        r = self._ok(self.request(TASK_DETAILS, {"Id": list(ids)}), "reading the print history")
+        return list(r.get("HistoryDetailList") or [])
+
+    def last_print(self) -> dict | None:
+        ids = self.history()
+        found = self.tasks(ids[-1:])
+        return found[0] if found else None
 
     def files(self, folder: str = "/local/") -> list[dict]:
         r = self._ok(self.request(FILE_LIST, {"Url": folder}), "listing files")
