@@ -142,6 +142,11 @@ gooslicer printer pause / resume / stop
 gooslicer printer camera --snapshot now.jpg   # a picture from the printer's camera
 ```
 
+The camera's live video is at `rtsp://PRINTER:554/video`: open it in VLC
+(Media > Open Network Stream). Pictures from it need ffmpeg
+(`sudo apt install ffmpeg`). With the lid on and the room dark the picture is
+nearly black: the camera has no light of its own.
+
 Nothing starts or stops a print without asking, and nothing is sent while the
 printer is busy.
 

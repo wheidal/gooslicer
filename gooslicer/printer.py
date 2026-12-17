@@ -280,7 +280,7 @@ class Printer:
         self._ok(self.request(DELETE_FILES, {"FileList": paths, "FolderList": []}), "deleting")
 
     def camera_url(self) -> str:
-        """Turns the camera's video stream on; returns its address (an MJPEG stream)."""
+        """Turns the camera's video stream on; returns its address (RTSP on the Mars 5 Ultra)."""
         r = self._ok(self.request(VIDEO, {"Enable": 1}), "turning the camera on")
         url = r.get("VideoUrl", "")
         if not url:

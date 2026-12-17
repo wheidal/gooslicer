@@ -60,6 +60,28 @@ def test_camera(fake):
     assert frame(url) == JPEG
 
 
+def test_rtsp_camera_uses_ffmpeg(tmp_path, monkeypatch):
+    """The Mars 5 Ultra streams RTSP: ffmpeg turns one frame into a JPEG,
+    over UDP first because the printer refuses TCP."""
+    log = tmp_path / "args"
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\n"
+                      f"echo \"$@\" >> {log}\n"
+                      "case \"$*\" in *udp*) echo 'Nonmatching transport' >&2; exit 1;; esac\n"
+                      "printf '\\377\\330jpeg\\377\\331'\n")
+    ffmpeg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert frame("rtsp://10.0.0.9:554/video") == b"\xff\xd8jpeg\xff\xd9"
+    tries = log.read_text().splitlines()
+    assert ["udp" in tries[0], "tcp" in tries[1]] == [True, True]
+
+
+def test_rtsp_camera_without_ffmpeg(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(pr.PrinterError, match="apt install ffmpeg"):
+        frame("rtsp://10.0.0.9:554/video")
+
+
 def test_no_printer_set_up():
     with pytest.raises(pr.PrinterError, match="printer find"):
         pr.connect_remembered()

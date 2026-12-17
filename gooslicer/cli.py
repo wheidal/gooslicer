@@ -849,7 +849,8 @@ def cmd_printer(args: argparse.Namespace) -> int:
                 return 0
             if what == "camera":
                 url = p.camera_url()
-                print(f"camera      {url}  (open it in a browser or a video player)")
+                player = "a video player such as VLC" if url.startswith("rtsp") else "a browser"
+                print(f"camera      {url}  (open it in {player})")
                 if args.snapshot:
                     from .camera import snapshot
                     snapshot(url, args.snapshot)
