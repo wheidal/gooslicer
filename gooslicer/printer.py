@@ -195,7 +195,10 @@ class Printer:
         self._stack = contextlib.ExitStack()
         try:
             self._ws = self._stack.enter_context(connect(f"ws://{self.address}:{self.port}/websocket",
-                                                         open_timeout=self.timeout, max_size=None))
+                                                         open_timeout=self.timeout, max_size=None,
+                                                         # the printer stops answering pings while it
+                                                         # takes in a file; requests have their own timeout
+                                                         ping_interval=None, close_timeout=2))
         except (OSError, TimeoutError) as e:
             raise PrinterError(f"can't connect to the printer at {self.address}: {e}") from e
 
@@ -325,6 +328,9 @@ class Printer:
         st = self.ready()
         if st.busy:
             raise PrinterError(f"the printer is busy: {st.describe()}")
+        # a large file takes minutes: let go of the control connection meanwhile (request()
+        # opens it again when it's next needed)
+        self.close()
         return upload(self.address, path, progress, self.http_port)
 
 
