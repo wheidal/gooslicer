@@ -1,3 +1,4 @@
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -99,7 +100,11 @@ def test_reference_settings_reproduced():
     p, r = load_printer("mars5ultra"), load_resin("elegoo-test-0.05")
     for i, layer in enumerate(layers[:12]):
         assert layer_settings(i, r).exposure_s == pytest.approx(layer.definition["exposure_s"], abs=1e-4)
-    assert round(print_time_s(len(layers), r, p)) == header.fields["printing_time_s"]
+    # CHITUBOX's estimate: our formula with its per-layer constant and no start time
+    chitubox = dataclasses.replace(p, extra_layer_time_s=2.6637, start_time_s=0.0)
+    assert round(print_time_s(len(layers), r, chitubox)) == header.fields["printing_time_s"]
+    # the real print took 2 h 12 min (7930 s) on firmware V1.5.1
+    assert print_time_s(len(layers), r, p) == pytest.approx(7930, abs=60)
     ours = header_fields(p, r, 0.05, 1000, 5881, header.fields["total_volume_mm3"])
     skip = {"software_info", "software_version", "file_time", "profile_name", "layer_content_offset",
             "total_price", "total_weight_g"}

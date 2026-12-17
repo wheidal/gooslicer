@@ -67,8 +67,11 @@ def layer_time_s(ls: LayerSettings, printer: Printer) -> float:
 
 def print_time_s(num_layers: int, resin: Resin, printer: Printer,
                  areas_mm2: list[float] | None = None) -> float:
-    return sum(layer_time_s(layer_settings(i, resin, areas_mm2[i] if areas_mm2 else None), printer)
-               for i in range(num_layers))
+    if num_layers <= 0:
+        return 0.0
+    return printer.start_time_s + sum(
+        layer_time_s(layer_settings(i, resin, areas_mm2[i] if areas_mm2 else None), printer)
+        for i in range(num_layers))
 
 
 def format_duration(seconds: float) -> str:

@@ -9,7 +9,12 @@ layer_height_range_mm = [0.01, 0.2]
 mirror_x = true                    # CHITUBOX mirrors X for this printer
 mirror_y = false
 goo_printer_name = "ELEGOO Mars 5 Ultra"   # written to the file's printer name/type fields
-# Per-layer time not covered by exposure, waits and lift/retract moves (the
-# tilt-release cycle). Fitted to CHITUBOX's 5881 s estimate for ROOK.goo; this
-# reproduces CHITUBOX's estimate, not a measured print time.
-extra_layer_time_s = 2.6637
+# Time not covered by exposure, waits and lift/retract moves: per layer (the
+# tilt-release cycle) and once per print (homing and filling the vat). Fitted
+# to three real prints on firmware V1.5.1, all to within a minute:
+#   calibration, 140 layers, 23 min 40 s; ROOK.goo, 1000 layers, 2 h 12 min;
+#   a 1283-layer part, 2 h 48 min.
+# CHITUBOX's estimates assume 2.6637 s per layer and no start time, which came
+# out 25-33 % short on this printer.
+extra_layer_time_s = 4.5214
+start_time_s = 193

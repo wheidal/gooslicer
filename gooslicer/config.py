@@ -65,6 +65,7 @@ class Printer:
     mirror_y: bool = False
     goo_printer_name: str = ""
     extra_layer_time_s: float = 0.0
+    start_time_s: float = 0.0  # once per print: homing, settling
 
     @property
     def width(self) -> int:
@@ -96,6 +97,7 @@ def load_printer(name: str) -> Printer:
         mirror_y=bool(d.get("mirror_y", False)),
         goo_printer_name=str(d.get("goo_printer_name", d.get("name", name))),
         extra_layer_time_s=float(d.get("extra_layer_time_s", 0.0)),
+        start_time_s=float(d.get("start_time_s", 0.0)),
     )
 
 
